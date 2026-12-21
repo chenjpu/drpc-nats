@@ -1,0 +1,93 @@
+name: ci
+
+# Authoritative gate for main; local gates documented in
+# docs/dev-environment.md stay as a pre-push check.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A pull request is superseded by its next push, so cancel it there. A push to
+# main keeps its run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      - run: go vet ./...
+      # The library supports 32-bit platforms; vet compiles the package and
+      # its tests for 386 without executing them (CGO is off so no 32-bit C
+      # toolchain is needed), catching untyped constants that overflow int
+      # even though the test job runs on amd64.
+      - run: CGO_ENABLED=0 GOARCH=386 go vet .
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # The docs are part of the contract, and their structural checks are
+      # cheap; running them first fails fast before the two long test steps.
+      - run: go test -run '^TestDocumentationConsistency$' -count=1 .
+      # Allocation counts are deterministic across machines, so they gate;
+      # ns/op is only logged. Runs before the -race suite because the race
+      # runtime allocates into the same counters.
+      - run: go test -run '^TestBenchmarkBudgets$' -count=1 -v .
+      - run: go test -race -count=1 -timeout=20m ./...
+
+      # TestMain already fails on leaked in-process servers, goroutines, heap,
+      # and descriptors. This catches an external nats-server if a future test
+      # starts one, and still reports when the test step failed.
+      - name: Check for leaked NATS servers
+        if: always()
+        run: |
+          if pgrep -x nats-server; then
+            echo "::error::a nats-server process survived the test run"
+            exit 1
+          fi
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+
+  vuln:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Do not put actions/setup-go before this step and do not pass
+      # go-version-file: setup-go exports GOTOOLCHAIN=local for later steps,
+      # and the action's own setup-go then installs the minimum from go.mod
+      # (1.27.0), which would report standard-library vulnerabilities already
+      # fixed in 1.27.2-1.27.5. Pin the verified toolchain explicitly so the
+      # scan uses go1.27.5 while the go line stays the minimum supported
+      # version (ADR-011). repo-checkout: false avoids a second checkout.
+      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          go-version-input: '1.27.5'
+          cache-dependency-path: go.sum
+          repo-checkout: false

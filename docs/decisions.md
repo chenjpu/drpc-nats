@@ -1,0 +1,379 @@
+# 架构决策记录（ADR）
+
+| 项目 | 内容 |
+|---|---|
+| 状态 | 开发中（未发布），ADR-001 ~ ADR-014 |
+| 格式 | 每条记录：状态、背景、决策、后果、已否决的备选 |
+| 相关文档 | [protocol.md](protocol.md)、[dev-environment.md](dev-environment.md)、[README](../README.md) |
+
+编号规则：`ADR-0NN`；只追加不修改。推翻旧决策时新增一条，并在旧条目注明 `Superseded by ADR-0NN`。
+
+---
+
+## ADR-001 以 NATS 字节流 + `net.Listener`/`net.Conn` 适配承载 drpc（路线 A）
+
+**状态**：采纳。
+
+**背景**：希望在不改 drpc、不发明新 RPC 线协议的前提下让 drpc 的服务跑在 NATS 上。可选的形态有两种：
+
+- 路线 A：NATS 只作为可靠有序的字节管道，drpc 全部逻辑（帧、流、多路复用、元数据、错误码、生成代码）通过一个 `net.Conn` 适配层复用；
+- 路线 B：为每条 RPC 建立独立 subject，把 drpc 帧拆到按方法/调用区分的 NATS subject 上，从而获得 per-RPC 的路由、ACL 与负载均衡。
+
+**决策**：采用路线 A，新增独立项目 `drpc-nats`（模块 `github.com/chenjpu/drpc-nats`，包名 `drpcnats`）。以 `Listen(nc, service, opts...) (net.Listener, error)` 与 `Dial(ctx, nc, service, opts...) (net.Conn, error)` 作为全部对外入口；服务端 `drpcserver.New(mux).Serve(ctx, lis)`、客户端 `drpcconn.New(conn)`、并发用 `drpcpool`。
+
+**后果**：
+
+- drpc 的生成代码、`drpcmux`、`drpcmetadata`、`drpcerr`、`drpcpool` 原样可用；风险集中在一个可独立测试的字节流传输层。
+- drpc 的 `drpcmanager` 用信号量保证一个 `Conn` 同一时刻只有一个 RPC/Stream，隧道化不损失任何多路复用能力；并发本来就要靠 `drpcpool` 开多条会话。
+- NATS 退化为管道：没有 per-RPC subject 路由、ACL 与负载均衡；需要这些能力时应另做路线 B 的传输。
+- 代价是服务端会话粘性与整会话失败语义（见 ADR-004、ADR-007、ADR-012）。
+
+**已否决**：
+
+- 路线 B：在核心 RPC 语义上不能复用 drpc 的 `drpcmanager`/`drpcstream`，需要重写调用状态机；当前没有 per-RPC ACL/路由的硬需求。
+- 修改 drpc 增加 NATS transport：drpc 是外部依赖，维护分叉成本高，且 `net.Conn` 已足够表达所需抽象。
+
+---
+
+## ADR-002 每个会话使用固定五个 subject，`sid` 由客户端随机生成
+
+**状态**：采纳。
+
+**背景**：会话内的字节流需要双向数据通道与双向控制通道；drpc 需要同一会话的帧严格有序。NATS 只保证同一发布者、同一 subject 上的消息顺序。
+
+**决策**：
+
+- `open = <prefix>.<service>`；
+- 数据：`c2s`/`s2c = <prefix>.<service>.{c2s,s2c}.<sid>`；
+- 控制：`ctrl.c2s`/`ctrl.s2c = <prefix>.<service>.ctrl.{c2s,s2c}.<sid>`；
+- `sid` 由客户端用 `crypto/rand` 生成 16 字节并编码为 32 位小写十六进制；`<prefix>` 为点分 token，默认 `drpc`；`<service>` 为单段 token。
+
+**后果**：
+
+- 数据与控制分离，控制帧（credit/ping/pong）不会排在阻塞的数据帧后面。
+- 每个方向只有一个发布者（客户端发 `c2s` 与 `ctrl.c2s`，服务端发 `s2c` 与 `ctrl.s2c`），NATS 对同一连接同一 subject 的顺序保证足以支撑序号协议。
+- subject 带随机 `sid`，不同会话互不干扰，客户端可以复用同一个 `*nats.Conn` 承载多个会话。
+- `service`/`prefix` 在入口做严格字符集校验，派生 subject 不会包含通配符或跨越 token 边界。
+
+**已否决**：
+
+- 每个会话共用一个 subject 承载控制帧：控制帧会被排在大量 DATA 之后，credit 归还和心跳被队头阻塞。
+- `sid` 用递增计数器或 NATS 请求的 `_INBOX`：可预测，易被其他客户端抢答或注入。
+
+---
+
+## ADR-003 `OPEN` 走 NATS 请求/回复，回复 subject 必须等于由 `sid` 派生的 `s2c`
+
+**状态**：采纳。
+
+**背景**：listener 需要从共享的 open subject 上区分不同客户端的会话，并把 `ACCEPT`/`REFUSE` 与初始 credit 只发给对应会话。若信任 `OPEN` 消息自带的 reply subject，任何客户端都能伪造 `OPEN` 让 listener 向任意 subject（包括其他会话）发消息。
+
+**决策**：客户端先订阅自己的 `s2c` 与 `ctrl.s2c` 并 `Flush`，再用 `PublishRequest(open, s2c, OPEN)` 发布 `OPEN`。listener 校验 `msg.Reply == <prefix>.<service>.s2c.<sid>`（`sid` 取自 `OPEN` 内），不匹配则**丢弃且不回复**并报告 `ErrProtocol`；只有在通过校验后才向该派生 subject 发布 `REFUSE`、`ACCEPT` 与初始 `CREDIT`。NATS 自身在无订阅者时返回的 503 “no responders” 状态消息（空负载 + Status 头）被客户端映射为 `nats.ErrNoResponders`。
+
+**后果**：
+
+- 伪造 `OPEN` 无法把 listener 当作反射源，也无法向其他会话的 subject 注入拒绝帧。
+- listener 无需维护“临时回复 subject”状态，`OPEN` 处理是无状态解析加派生。
+- 客户端在发布 `OPEN` 前多一次 `Flush`（约 0.5 RTT），换来握手回复与初始 credit 不会丢失。
+- `OPEN` 的 reply 必须在客户端和 listener 之间保持同一派生规则；任何派生逻辑改动都是线格式变更。
+
+**已否决**：
+
+- 使用独立 `_INBOX` 作为回复 subject：无法验证归属，且 inbox 与会话 subject 分裂，多一次映射。
+- listener 在拒绝时向客户端未验证的 reply 发布 `REFUSE`：构成反射面。
+
+---
+
+## ADR-004 数据帧带连续序号，缺口/重复/乱序即令会话失败，不重传
+
+**状态**：采纳。
+
+**背景**：drpc 的流依赖字节流不丢、不重、有序。core NATS 是 at-most-once，正常情况下同一连接同一 subject 保持发布顺序；但慢消费者丢消息、连接中断、重连或恶意帧都可能破坏这一前提。
+
+**决策**：每个数据 subject 上的帧为 `type(1) + seq(8 BE) + payload`，序号从 0 开始逐帧加 1，`FIN` 也占一个序号。接收方严格校验：`seq` 不等于期望值、`FIN` 之后再来帧、未知类型、空 DATA、带负载的 FIN、截断帧，全部以 `ErrProtocol` 使会话失败。不实现重传、确认或重放缓冲。
+
+**后果**：
+
+- 任何数据丢失或乱序都不会被静默地当作有效字节流交给 drpc；失败语义等同 TCP reset。
+- 不引入额外 RTT 级确认；流控由 credit 负责（ADR-005），序号只负责完整性。
+- core NATS 无法做到跨连接续传；NATS 连接一断，会话即失败（`ErrClosed`）。
+- 慢消费者由 `nats.go` 的订阅状态事件显式感知并映射为 `ErrSlowConsumer`，而不是等序号缺口。
+
+**已否决**：
+
+- 缺口时等待补发/重传：core NATS 不保存历史，重传需要 JetStream 或应用层缓冲，超出“字节管道”的范围。
+- 不编号、仅依赖 NATS 顺序：慢消费者或重连丢包时无法察觉，drpc 会读到被静默截断/拼接的流。
+
+---
+
+## ADR-005 基于 credit 的字节级流控，发送方初始 credit 为 0
+
+**状态**：采纳。
+
+**背景**：NATS 订阅缓冲不是无界的；如果发送方不受限制地发布，`nats.go` 会把订阅判为慢消费者并丢消息，而丢消息在 ADR-004 下等于会话失败。需要端到端背压。
+
+**决策**：
+
+- 每个方向独立：接收方窗口 `W`（`WithWindow`，默认 4 MiB，最大 1 GiB）；发送方初始 credit 为 0，只由对端 `CREDIT(amount)` 帧增长。
+- 发送方仅在 `credit > 0` 时发送 DATA，每帧取 `min(待发字节, chunk_eff, credit)`，并等量扣减 credit。
+- 接收方保证未读缓冲 `<= W`，超过即 `ErrProtocol`；应用 `Read` 消费后累计 `consumed`，当缓冲清空或 `consumed >= max(W/4, 1)` 时发 `CREDIT(consumed)` 并清零。
+- `credit + amount > 1 GiB` 为协议错误（`credit overflow`）；`amount` 范围 `[1, 1 GiB]`。
+- 分片大小 `chunk_eff` 取配置、对端提议、NATS `MaxPayload - 9`、16 MiB 上限的最小值；`ACCEPT` 只能收紧客户端的提议。
+
+**后果**：
+
+- 接收方的应用不读时，发送方 `Write` 阻塞在 credit 上，NATS 订阅队列不会堆积到被判定为慢消费者。
+- 缓冲清空即归还的设计避免小窗口（例如 16 字节）配合小 `Read` 时的永久阻塞；`W/4` 阈值避免每读一次就发一条控制消息。
+- 与 drpc 的消息级流控叠加：drpc 自己在写消息时会分片，drpc-nats 提供的是字节级背压，两者不冲突。
+- 两个方向的窗口可以不同，握手各自告知；发送上限由接收方的窗口决定。
+
+**已否决**：
+
+- 只靠 NATS 订阅缓冲与 `PendingLimits` 背压：满时是丢消息或慢消费者错误，而不是阻塞发送方，无法作为可靠流控。
+- 停止等待（stop-and-wait）逐帧确认：每帧一个 RTT，吞吐不可接受。
+
+---
+
+## ADR-006 心跳由客户端发送，空闲超时双向生效
+
+**状态**：采纳。
+
+**背景**：NATS 连接可能半开或对端进程静默消失；drpc 在连接上阻塞读写时需要最终失败，而不是永久挂起。服务端不应为每个会话主动轮询客户端，因为客户端知道何时需要保活。
+
+**决策**：
+
+- 客户端每 `heartbeat`（默认 20s）在 `ctrl.c2s` 发送 1 字节 `PING`（不论是否空闲）；对端收到 `PING` 在相反方向的控制 subject 上回 `PONG`。服务端不主动发 PING。
+- 收到任何入站帧（DATA、FIN、CREDIT、PING、PONG）都刷新 `lastRecv`；空闲定时器到期后复核 `lastRecv`，确实超过 `idleTimeout`（默认 60s）才以 `ErrIdleTimeout` 失败。
+- `heartbeat` 与 `idleTimeout` 必须同时为 0（关闭存活检测）或同时为正且 `heartbeat < idleTimeout`；在选项校验阶段强制。
+- 收到对端 FIN 后停止两种定时器。
+
+**后果**：
+
+- 空闲会话由客户端 PING/服务端 PONG 双向维持，两端的空闲定时器都能刷新。
+- 客户端若不发心跳（例如显式关闭存活检测）而服务端开启，服务端会在 `idleTimeout` 后回收该会话；这是有意的单边强制。
+- 心跳开销是每会话每 20 秒两条 1 字节消息，可忽略。
+- 半开连接最迟在 `idleTimeout` 后被本地清理。
+
+**已否决**：
+
+- 服务端主动 PING 客户端：服务端需要为每个空闲会话维护额外的发送定时器，且客户端同样要回 PONG，不比客户端发起更省。
+- 依赖 NATS 连接级 ping：NATS 自己的 ping 只检测客户端到服务器，不覆盖“NATS 正常但 drpc 对端消失或卡死”的情况。
+
+---
+
+## ADR-007 FIN 半关闭、本地 Close 保序，失败即整条会话
+
+**状态**：采纳。
+
+**背景**：`drpcserver`/`drpcconn` 依赖 `io.EOF` 判断对端正常结束，依赖错误判断异常。`net.Conn.Close` 必须幂等，且不能在仍有 DATA 分片在发送时把 FIN 插到前面。
+
+**决策**：
+
+- 本地 `Close` 幂等返回 `nil`：先置 `localClosed` 唤醒阻塞的 `Write`/`Read`，再取发送串行锁等待进行中的分片发完，然后发布 `FIN`（尽力而为），最后 `terminate()` 释放订阅与定时器。从不关闭共享的 `*nats.Conn`。
+- 收到对端 `FIN` 后，已缓冲数据仍可读完再返回 `io.EOF`；此后 `Write` 返回 `ErrClosed`。
+- `fail(err)` 记录首个失败且不覆盖本地已正常关闭；唤醒所有等待者，停止定时器，释放订阅，调用一次 `WithErrorHandler`。
+- 错误映射：本地关闭/NATS 连接关闭或排空/订阅关闭 → `ErrClosed`（包装 `net.ErrClosed`）；慢消费者 → `ErrSlowConsumer`；空闲超时 → `ErrIdleTimeout`；畸形帧、序号、窗口、credit 违规 → `ErrProtocol`；发布失败保留底层 NATS 错误。
+- 每个会话用一个 `watch` goroutine 监听数据订阅的 `SubscriptionClosed`/`SubscriptionSlowConsumer` 状态事件以及 NATS 连接的 `CLOSED` 状态。
+
+**后果**：
+
+- 正常关闭时对端能读到完整字节流并以 `io.EOF` 结束。
+- 任何异常都使整条会话（即该 drpc 连接）失败；`drpcpool` 通过 `Unblocked()`/`Closed()` 跳过失效连接并重新拨号。
+- `nats.go` 关闭连接时不会给异步订阅调用关闭回调，`watch` 必须同时监听连接级 `CLOSED` 状态，否则会话会阻塞到空闲超时。
+
+**已否决**：
+
+- 失败后尝试半关闭保留读方向：失败意味着字节流完整性已不可信，继续读只会把错误数据交给 drpc。
+
+---
+
+## ADR-008 监听限额、accept backlog 与会话注册表
+
+**状态**：采纳。
+
+**背景**：listener 在 NATS 回调 goroutine 中处理 `OPEN`，不能阻塞；`Accept` 由应用（`drpcserver.Serve`）在另一 goroutine 调用。需要在两者之间安全地传递已建立会话，并限制资源占用。
+
+**决策**：
+
+- listener 在互斥锁下维护 `active`、`sessions`、`accepted`、`acceptQ`（切片队列）与 `closed`。`acceptQ` 用有缓冲 1 的 `acceptWake` 唤醒 `Accept`，而不是无缓冲 channel，避免死会话占满队列造成死锁。
+- `onOpen` 通过校验后检查：已关闭 → `REFUSE closed`；`active >= maxSessions` → `REFUSE busy`（`too many sessions`）；`len(acceptQ) >= acceptBacklog` → `REFUSE busy`（`accept backlog is full`）。通过后 `active++` 并登记会话，再订阅入站 subject、发布 `ACCEPT`/初始 `CREDIT`、入队。
+- 会话在 `onOpen` 时即标记 `established`（在订阅入站 subject 之后），因为它比客户端更早完成建立。
+- `remove(s)` 是会话 `onClose` 钩子，恰好调用一次：从 `sessions` 删除、`active--`，若会话尚未被 `Accept` 则从 `acceptQ` 摘除。错误路径统一调用 `s.terminate()` 走该钩子。
+- `Accept` 在队列为空时等待 `acceptWake` 或 `closeCh`；关闭后返回 `net.ErrClosed`。`Close` 幂等，取消订阅 open subject 并关闭所有已登记会话（包括未取走的），但不关闭 `nc`。
+
+**后果**：
+
+- 未被 `Accept` 的会话若提前终止（对端关闭、协议错误），不会永久占用名额或卡住队列。
+- `WithMaxSessions` 限制的是 listener 上的全部会话；`WithAcceptBacklog` 只限制已建立未取走的部分，便于诊断应用 `Accept` 过慢。
+- `Close` 同时关闭所有会话，正是 `drpcserver.Serve` 在 ctx 取消时依赖的行为：`Serve` 关闭 listener，`ServeOne` 的读循环随会话关闭退出，`tracker.Wait()` 才能返回。
+
+**已否决**：
+
+- 用无缓冲 `chan *session` 作为 accept 队列：会话在入队前终止时无人接收，回调 goroutine 阻塞或名额泄漏。
+- 后台 goroutine 逐个处理 `OPEN`：需要额外的生命周期管理，且 `onOpen` 只做有界本地操作，无必要。
+
+---
+
+## ADR-009 open subject 使用 queue group，默认取服务名
+
+**状态**：采纳。
+
+**背景**：同一服务的多个 listener（多进程或多实例）都能接收 `OPEN` 才具备水平扩展能力；但一条 `OPEN` 只能由一个 listener 应答，否则同一 `sid` 会被建立两次。
+
+**决策**：listener 用 `QueueSubscribe(<prefix>.<service>, queue, onOpen)`，`queue` 默认等于 `service`，可用 `WithQueueGroup` 覆盖（字符集限 `[A-Za-z0-9._-]`）。`Listen` 在返回前 `Flush` 订阅，保证随后立即 `Dial` 时订阅已生效。
+
+**后果**：
+
+- 同服务同组的多个 listener 由 NATS 分摊 `OPEN`，每个会话只属于一个 listener，之后的所有帧都只到该 listener 的会话 subject。
+- 会话不迁移：listener 退出时其会话全部关闭，客户端需要重新 `Dial`（由 `drpcpool` 等上层重试）。
+- 若不同应用误用相同前缀与服务名但不同 queue group，同一 `OPEN` 会被多个 listener 应答；因此前缀/服务名应视为部署级命名空间。
+
+**已否决**：
+
+- 普通 `Subscribe`：多个 listener 会同时应答同一 `OPEN`，产生重复 `ACCEPT` 与会话冲突。
+- 默认 queue group 用随机值：多个 listener 之间无法自动分摊。
+
+---
+
+## ADR-010 默认参数与硬边界
+
+**状态**：采纳。
+
+**背景**：需要一组对中小规模 RPC 合理、同时不会让单个错误或恶意帧耗尽内存的默认值。
+
+**决策**：
+
+| 项 | 默认 | 硬边界 |
+|---|---|---|
+| 前缀 | `drpc` | 点分 token，`[A-Za-z0-9_-]` |
+| 分片 `chunk` | 64 KiB | `[1, 16 MiB]`，且不超过 `NATS MaxPayload - 9` |
+| 窗口 | 4 MiB | `[1, 1 GiB]` |
+| `maxSessions` | 1024 | `>= 1` |
+| `acceptBacklog` | 64 | `>= 1` |
+| 握手超时 | 5s | `> 0` |
+| 心跳 / 空闲超时 | 20s / 60s | 同时为 0 或同时 `> 0` 且心跳更短 |
+| queue group | 服务名 | `[A-Za-z0-9._-]` |
+| `REFUSE` 原因 | — | 最多 256 字节 |
+
+非法选项在 `Listen`/`Dial` 入口返回错误，不产生任何 NATS 流量。
+
+**后果**：
+
+- 默认窗口允许单个大消息无需等待 credit 往返，同时把每会话每方向的未读缓冲上限定在 4 MiB。
+- 16 MiB 的 `chunk` 上限与 NATS 默认 `max_payload`（1 MiB）相容：默认实际值是 64 KiB，用户调大 NATS 负载上限后才能用到更大分片。
+- credit 累加上限与窗口上限都为 1 GiB，避免 32 位平台溢出并为实现提供统一的越界判断。
+
+**已否决**：
+
+- 窗口不设上限：单个慢消费者会话可占用任意内存。
+- 允许只配置心跳或只配置空闲超时：两种定时器相互依赖，单独配置只会造成难以解释的半开检测行为。
+
+---
+
+## ADR-011 Go 版本策略：`go 1.27.0` + `toolchain go1.27.5`
+
+**状态**：采纳。
+
+**背景**：沿用 `connectnats-go` 的版本策略：`go` 行写当前最低支持版本（n-1 与依赖最高要求取较大者），`toolchain` 固定到已验证补丁版；`vuln` 扫描需使用包含标准库安全修复的工具链。
+
+**决策**：
+
+- `go.mod`：`go 1.27.0`，`toolchain go1.27.5`。`nats.go v1.56.0` 要求 `go 1.26.0`，`nats-server/v2 v2.15.4`（仅测试依赖）要求 `go 1.27.0`，`storj.io/drpc v1.1.1` 要求 `go 1.19`；取 n-1（1.27.0）与依赖最高要求的较大值仍为 1.27.0。
+- CI `vuln` job 不先跑 `actions/setup-go`，直接给 `govulncheck-action` 指定 `go-version-input: '1.27.5'`，避免 `setup-go` 导出 `GOTOOLCHAIN=local` 让扫描落到 1.27.0 而报告已修复的标准库漏洞。
+- CI `build` job 额外执行 `CGO_ENABLED=0 GOARCH=386 go vet .`，以 32 位 `int` 编译库与测试，抓出 `int` 溢出常量（例如窗口/credit 边界相关代码）。
+- 本地验证使用 go1.27.5 工具链；Windows 上默认 `go` 为更新版本时需 prepend 1.27.5 的 `bin` 目录并设置 `GOTOOLCHAIN=local`，否则 `goleak` 会对新版 `internal/poll` 的 goroutine 误报。
+
+**后果**：
+
+- 使用 1.27.0–1.27.4 的用户会被 `toolchain` 指令自动拉取 1.27.5；`go` 行不强制补丁版本。
+- 当依赖或 n-1 策略变化时只需提升 `go` 行并追加新 ADR。
+
+**已否决**：
+
+- `go 1.27.5`：会不必要地提高最低要求，违背 n-1 策略。
+- 不写 `toolchain`：CI 可能用最低版本构建，无法固定已修补的标准库。
+
+---
+
+## ADR-012 不改 drpc；并发交给 `drpcpool`，接受“取消拆整条会话”
+
+**状态**：采纳。
+
+**背景**：drpc 的 `drpcmanager` 用一个信号量保证一个 `drpc.Conn` 同时只有一个进行中的 RPC/Stream，并在客户端取消进行中的调用时终止整个 manager。这是 drpc 自身的语义，不是传输层引入的。
+
+**决策**：
+
+- 不 fork、不修改 drpc；`drpc-nats` 只依赖其公开包 `drpcconn`、`drpcserver`、`drpcmux`、`drpcpool`、`drpcmetadata`、`drpcerr`。
+- 并发 RPC 通过 `drpcpool` 打开多条会话；`Dial` 每次调用建立独立会话。`drpcpool` 的 dial 函数返回 `drpcconn.New(conn)`。
+- 文档明确说明：取消一个进行中的调用会关闭该客户端 drpc 连接，重试或后续调用应通过 `drpcpool` 取得新连接；传输层不尝试在 drpc 之外保留被取消的连接。
+
+**后果**：
+
+- 升级 drpc 只需更新 `go.mod`，无分叉补丁负担。
+- 被取消的调用会让该会话上的其他等待者失败并由连接池重建连接；这是 drpc 的既定行为，与 TCP 传输下完全一致。
+- 端到端测试 `TestDRPCCancelPropagates` 验证服务端 handler 的 ctx 被取消、客户端及时返回、新会话不受影响。
+
+**已否决**：
+
+- 在 `drpc-nats` 内部对 `net.Conn` 做多路复用以绕过 drpc 的单调用限制：会重复 `drpcmanager` 的职责并与 drpc 的流状态机冲突；drpc 生成代码和 `drpcpool` 已提供正确的并发路径。
+
+---
+
+## ADR-013 测试基建、白盒协议注入、fuzz 与分配预算
+
+**状态**：采纳。
+
+**背景**：传输层的错误大多只在竞态、畸形输入或资源泄漏时出现；仅靠正常路径的往返测试不足以支撑可靠性声明。
+
+**决策**：
+
+- 所有测试在进程内启动真实 `nats-server`（`internal/natstest`），不依赖外部进程或固定端口；`TestMain` 在所有测试后运行 `goleak`、NATS 清理检查与 `internal/testgate` 资源门禁。
+- 外部测试（`package drpcnats_test`）覆盖 `net.Conn` 语义、生命周期、握手超时/拒绝、限额、心跳/空闲、queue group 与端到端 drpc（一元、三种流、元数据、`drpcerr`、取消、`drpcpool`）。
+- 白盒测试（`protocol_test.go`、`internal_test.go`）通过真实 NATS 向会话的数据/控制 subject 直接注入缺口、重复、乱序、超窗、空 DATA、截断帧、未知类型、FIN 后帧、越界 credit、畸形控制帧，以及用假服务端回复坏 `ACCEPT`/`REFUSE`，断言 `ErrProtocol` 与资源释放。
+- 所有帧解析入口（`FuzzParseDataFrame`、`FuzzParseOpen`、`FuzzParseHandshakeReply`、`FuzzParseCredit`）有 fuzz 目标，校验“要么拒绝、要么重新编码与输入一致”；CI 不跑长 fuzz，本地按 README 命令短跑。
+- 基准（`bench_test.go`）测往返延迟、单向流吞吐与完整 drpc 一元调用；`TestBenchmarkBudgets` 对分配次数与字节数设闸，`-race` 下跳过；时间指标只记录不设硬闸，另设宽松的延迟/吞吐下限以捕捉数量级回退。
+- 文档一致性由 `TestDocumentationConsistency` 检查 ADR 编号、文档相对链接与 CHANGELOG 的 `[Unreleased]`。
+
+**后果**：
+
+- 测试不依赖机器上的 `nats-server` 可执行文件，Windows 与 Linux 行为一致。
+- 白盒测试与内部字段（subject 名、会话结构）耦合；内部重构时需要同步更新，换来的是对每个协议错误分支的直接覆盖。
+- 分配预算在非 `-race` 的 linux/amd64 CI 步骤中先跑，再跑 `-race` 全套。
+
+**已否决**：
+
+- 仅用 mock NATS：无法验证真实 `nats.go` 的订阅状态事件、MaxPayload、no-responders 行为与消息复制规则。
+- 只测 `net.Conn` 往返：无法证明序号、credit、握手回复的错误路径会按协议终止会话。
+
+---
+
+## ADR-014 默认参数核对 drpc 自有默认值：分片 64 KiB 与窗口 4 MiB 沿用 `drpcwire`，其余按本项目建议值
+
+**状态**：采纳（补充 ADR-010；不修改 ADR-010 的记录）。
+
+**背景**：默认参数应尽量参考 drpc 库；drpc 中没有对应定义的就按本项目的建议值处理。drpc 是外部依赖，它的可配置项分布在 `drpcstream`、`drpcwire`、`drpcmanager`，需要逐项核对，不能凭名称猜测对应关系。
+
+**核对结果**：
+
+| drpc-nats 参数 | 当前默认 | drpc 对应定义 | 结论 |
+|---|---|---|---|
+| 分片 `chunk` | 64 KiB | `drpcstream.Options.SplitSize` 为 0 时传给 `drpcwire.SplitData(buf, 0)`，后者在 `n == 0` 时取 `64 * 1024`（`drpcwire/split.go`） | 保留，与 drpc 默认分帧大小一致 |
+| 窗口 `window` | 4 MiB | `drpcwire.NewReaderWithOptions` 在 `ReaderOptions.MaximumBufferSize == 0` 时设为 `4 << 20`（4 MiB，`drpcwire/reader.go`），即 drpc 默认允许缓冲的最大包数据；本会话窗口就是每个方向的接收缓冲上限 | 保留，与 drpc 默认缓冲上限一致 |
+| drpc 写缓冲 | 无对应选项 | `drpcwire.NewWriter(w, 0)` 默认 `4 * 1024`（`drpcwire/writer.go`） | 不映射：这是 drpc 在 `net.Conn` 之上攒批的写缓冲，不是线协议分片大小；把它当 chunk 会让每条 NATS 消息缩小 16 倍 |
+| 空闲/心跳 | 20s / 60s | `drpcmanager.Options.InactivityTimeout` 默认为 0（关闭），只约束服务端 `NewServerStream` 等待客户端发起调用的时间，不检测已建立连接的半开或对端消失 | 不映射，保留本项目建议值 20s / 60s |
+| 握手超时 | 5s | drpc 没有默认值，由调用方的 `ctx` / `net.Dialer` 决定 | 保留建议值 5s |
+| 前缀、最大会话数、accept backlog、queue group | `drpc` / 1024 / 64 / 服务名 | drpc 没有 NATS subject 命名空间或 listener 限额，`drpcpool` 的 `Capacity: 0` 也只表示不缓存 | 保留建议值 |
+
+**决策**：运行时不改变任何默认值，`DefaultChunkSize` 与 `DefaultWindow` 在文档中明确标注为沿用 drpc 的 `drpcwire` 默认值，其余参数标注为本项目建议值；新增 `TestDefaults`（`frame_test.go`）锁定导出的默认常量、`defaultConfig` 的解析结果，并验证 `drpcwire.SplitData(..., 0)` 仍以 `DefaultChunkSize` 分片。4 MiB 的 reader 默认值在 drpc 中未导出，按上游文档记录值在测试注释中说明。
+
+**后果**：
+
+- 对熟悉 drpc 的用户，默认分片与缓冲上限与 drpc 自身一致，不会因为传输层默认值过小或过大而改变 drpc 的分帧/缓冲行为预期；两个值都可通过 `WithChunkSize`/`WithWindow` 覆盖。
+- 如果 drpc 升级后改变 `SplitData` 的默认分片或 reader 的默认缓冲（后者需靠人工复核），`TestDefaults` 或核对流程会暴露漂移，届时新增 ADR 决定是否跟随。
+- 存活检测与 listener 限额是本项目自己的策略，不冒充 drpc 语义；用户仍可按 ADR-006 同时关闭心跳/空闲检测。
+
+**已否决**：
+
+- 把 `drpcwire.NewWriter` 的 4 KiB 当作分片默认值：语义不同，且会把 NATS 消息数放大约 16 倍。
+- 把 `InactivityTimeout` 的默认 0 当作空闲超时默认值：那会让半开连接永远挂起；本项目的空闲检测默认开启，并允许用户显式同时设为 0 关闭。
+- 把 `drpcwire.Reader` 的初始缓冲 `4096` 当作窗口默认值：它只是按需增长的起始容量，不是上限；4 KiB 窗口会让稍大的 drpc 包反复等待 credit 往返。

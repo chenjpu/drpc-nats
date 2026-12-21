@@ -1,0 +1,184 @@
+# drpc-nats
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/chenjpu/drpc-nats.svg)](https://pkg.go.dev/github.com/chenjpu/drpc-nats)
+[![CI](https://github.com/chenjpu/drpc-nats/actions/workflows/ci.yml/badge.svg)](https://github.com/chenjpu/drpc-nats/actions/workflows/ci.yml)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/chenjpu/drpc-nats)](https://github.com/chenjpu/drpc-nats/blob/main/go.mod)
+[![License](https://img.shields.io/github/license/chenjpu/drpc-nats)](LICENSE)
+
+`drpc-nats` 把 [NATS](https://nats.io) 当作一条**可靠、有序的字节管道**，为 [storj.io/drpc](https://github.com/storj/drpc) 提供 `net.Listener` / `net.Conn` 传输适配。它**不修改 drpc、不定义新的 RPC 线协议**：drpc 原有的 `drpcconn`、`drpcserver`、`drpcmux`、`drpcpool`、`drpcwire`、元数据与错误码全部原样复用，NATS 只负责在两个端点之间搬运字节。
+
+> **状态**：开发中，尚未发布首个版本。协议版本为 v1，Go API 在 v0.1.0 之前仍可能调整。当前目标 Go 版本为 1.27.0（`toolchain go1.27.5`），见 [`docs/decisions.md`](docs/decisions.md) 的 ADR-011。
+
+## 工作原理
+
+```text
+客户端                                                          服务端
+pb.Client ── drpcconn.Conn ── drpc-nats session ═══ NATS ═══ session ── net.Listener ── drpcserver.Serve
+                                 (net.Conn)                 五个 subject                (net.Conn)
+```
+
+一次 drpc 连接对应一个 drpc-nats 会话；每个会话使用五个 NATS subject：
+
+| Subject | 用途 |
+|---|---|
+| `<prefix>.<service>` | 打开会话（`OPEN` 请求），listener 以 queue group 订阅 |
+| `<prefix>.<service>.c2s.<sid>` | 客户端 → 服务端的 DATA / FIN 帧 |
+| `<prefix>.<service>.s2c.<sid>` | 服务端 → 客户端的握手回复、DATA / FIN 帧 |
+| `<prefix>.<service>.ctrl.c2s.<sid>` | 客户端 → 服务端的 CREDIT / PING / PONG 控制帧 |
+| `<prefix>.<service>.ctrl.s2c.<sid>` | 服务端 → 客户端的 CREDIT / PING / PONG 控制帧 |
+
+`<sid>` 是客户端为每个会话生成的 16 字节随机数的 32 位小写十六进制。`<prefix>` 默认 `drpc`，`<service>` 是单段 subject token。完整线格式、握手、流控与失败模型见 [`docs/protocol.md`](docs/protocol.md)。
+
+## 快速开始
+
+```bash
+go get github.com/chenjpu/drpc-nats
+```
+
+服务端：`Listen` 返回一个普通的 `net.Listener`，直接交给 `drpcserver.Serve`。`Serve` 在 `ctx` 取消时会关闭 listener 并等待所有会话退出。
+
+```go
+nc, err := nats.Connect(nats.DefaultURL)
+if err != nil {
+	return err
+}
+defer nc.Close() // drpc-nats 借用 nc，从不关闭它
+
+lis, err := drpcnats.Listen(nc, "echo")
+if err != nil {
+	return err
+}
+
+mux := drpcmux.New()
+if err := testpb.DRPCRegisterEcho(mux, &echoServer{}); err != nil { // 你自己的生成代码
+	return err
+}
+return drpcserver.New(mux).Serve(ctx, lis)
+```
+
+客户端：`Dial` 返回一个 `net.Conn`，交给 `drpcconn.New`，之后就是普通的 drpc 客户端。
+
+```go
+nc, err := nats.Connect(nats.DefaultURL)
+if err != nil {
+	return err
+}
+defer nc.Close()
+
+raw, err := drpcnats.Dial(ctx, nc, "echo")
+if err != nil {
+	return err
+}
+conn := drpcconn.New(raw)
+defer conn.Close()
+
+client := testpb.NewDRPCEchoClient(conn)
+out, err := client.Unary(ctx, &testpb.Message{Data: []byte("hello")})
+```
+
+并发：drpc 的约定是**一个 `drpc.Conn` 同一时刻只能有一个进行中的调用或流**，并发请用 `drpcpool`。连接池的 dial 函数返回 `drpcconn.New(raw)` 即可：
+
+```go
+pool := drpcpool.New[string, *drpcconn.Conn](drpcpool.Options{Capacity: 8})
+defer pool.Close()
+
+conn := pool.Get(ctx, "echo", func(ctx context.Context, _ string) (*drpcconn.Conn, error) {
+	raw, err := drpcnats.Dial(ctx, nc, "echo")
+	if err != nil {
+		return nil, err
+	}
+	return drpcconn.New(raw), nil
+})
+client := testpb.NewDRPCEchoClient(conn)
+```
+
+被取消的进行中调用会让 drpc 关闭整条客户端连接（drpc 自身的语义，与传输无关）；`drpcpool` 会自动跳过已阻塞/已关闭的连接并重新拨号。可运行的端到端示例（一元、三种流、元数据、`drpcerr` 错误码、取消、连接池）见 [`e2e_test.go`](e2e_test.go)。
+
+## API
+
+```go
+func Listen(nc *nats.Conn, service string, opts ...Option) (net.Listener, error)
+func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (net.Conn, error)
+```
+
+`Listen` 返回的 listener 的 `Accept` 返回 `net.Conn`；`Close` 幂等，取消订阅 open subject，并关闭该 listener 已创建的全部会话（包括已接受和尚未接受的），但不会关闭借用的 `*nats.Conn`。`Dial` 返回的 `net.Conn` 完整支持 `Read`/`Write`/`Close` 与三个 deadline 方法，`Close` 幂等且不影响共享的 `*nats.Conn`。
+
+| 选项 | 默认值 | 适用方 | 说明 |
+|---|---|---|---|
+| `WithPrefix(string)` | `drpc` | 双方 | subject 前缀，点分 token，每段限 `[A-Za-z0-9_-]` |
+| `WithChunkSize(int)` | 64 KiB | 双方 | 单条 DATA 消息的最大负载；实际取配置值、对端提议、NATS `MaxPayload-9` 与 16 MiB 上限的最小值 |
+| `WithWindow(int)` | 4 MiB | 双方 | 每个方向的接收窗口字节数，范围 `[1, 1 GiB]` |
+| `WithMaxSessions(int)` | 1024 | listener | 并发会话上限（含建立中、待 Accept 与已 Accept 的会话），超出回 `REFUSE busy` |
+| `WithAcceptBacklog(int)` | 64 | listener | 已建立但尚未被 `Accept` 取走的会话上限，超出回 `REFUSE busy` |
+| `WithHandshakeTimeout(time.Duration)` | 5s | listener / Dial | `Listen` 用它等待 open 订阅生效；`Dial` 用它限制整个 `OPEN` 往返 |
+| `WithHeartbeatInterval(time.Duration)` | 20s | 双方 | 客户端每隔该间隔发送 `PING`；服务端不主动 ping |
+| `WithSessionIdleTimeout(time.Duration)` | 60s | 双方 | 超过该时长没有收到对端任何数据或控制帧即以 `ErrIdleTimeout` 失败；与心跳必须同时为 0 或同时为正且心跳严格更短 |
+| `WithQueueGroup(string)` | 服务名 | listener | open subject 上的 NATS queue group；同服务同组的多个 listener 分摊新会话 |
+| `WithErrorHandler(func(error))` | 无 | 双方 | 后台失败（协议错误、空闲超时、NATS 断开、慢消费者等）与坏 `OPEN` 的回调；在 NATS 回调 goroutine 中执行，不得阻塞 |
+
+导出的错误：`ErrClosed`（同时包装 `net.ErrClosed`）、`ErrProtocol`、`ErrRefused`、`ErrIdleTimeout`、`ErrSlowConsumer`。`Dial` 在无人监听服务时返回包装 `nats.ErrNoResponders` 的错误，握手超时返回包装 `context.DeadlineExceeded` 的错误，被拒绝时返回包装 `ErrRefused` 并附带拒绝码与原因。常量 `DefaultPrefix`、`DefaultChunkSize`、`DefaultWindow`、`DefaultMaxSessions`、`DefaultAcceptBacklog`、`DefaultHandshakeTimeout`、`DefaultHeartbeatInterval`、`DefaultSessionIdleTimeout` 给出上表默认值。
+
+默认值来源：`DefaultChunkSize`（64 KiB）与 drpc 自身的分帧默认值一致（`drpcwire.SplitData` 在 `n == 0` 时按 64 KiB 分片）；`DefaultWindow`（4 MiB）与 `drpcwire.ReaderOptions.MaximumBufferSize` 的默认值一致（每个方向的接收窗口对应 drpc 缓冲一个完整包所需的上限）。其余参数在 drpc 中没有对应定义（`drpcmanager.Options.InactivityTimeout` 默认 0 且只约束等待调用开始，`drpcwire.NewWriter` 的 4 KiB 只是内部写缓冲），按本项目的建议值处理，核对记录见 ADR-014。
+
+## 语义与保证
+
+- **有序、单方向不重不漏**：每个数据 subject 上的帧带从 0 开始、逐帧加 1 的序号（`FIN` 也占一个序号）。出现缺口、重复、乱序、`FIN` 之后的任何帧或畸形帧，接收方立即以 `ErrProtocol` 终止会话，效果等同 TCP reset。core NATS 不重传，因此序号缺口不可能被悄悄容忍。
+- **基于 credit 的字节级流控**：发送方的初始 credit 为 0，只由接收方的 `CREDIT` 帧增长；接收方保证未读缓冲不超过自己宣告的窗口，应用 `Read` 消费数据后按阈值归还 credit。`CREDIT` 使发送方 credit 超过 1 GiB，或对端发送超过窗口的数据，都是协议错误。
+- **半关闭与排空**：本地 `Close` 会先等待已进入 `Write` 的分片按序发出，再发送 `FIN`，随后释放订阅与定时器；收到对端 `FIN` 后已缓冲的数据仍可读完，之后 `Read` 返回 `io.EOF`，再 `Write` 返回 `ErrClosed`。
+- **失败即整条会话**：首个失败生效（本地已正常关闭除外），阻塞中的 `Read`/`Write` 被唤醒并返回该错误，随后以同样错误经由 `WithErrorHandler` 报告一次。NATS 连接关闭/排空、订阅关闭映射为 `ErrClosed`，NATS 判定订阅为慢消费者（开始丢消息）映射为 `ErrSlowConsumer`。
+- **服务端会话粘性**：一个会话从建立到结束只属于接收 `OPEN` 的那个 listener。多个 listener 使用相同服务名与 queue group 时，NATS 会把不同的 `OPEN` 分摊给它们；这是无状态的分摊，不是同一会话的迁移。
+- **并发模型**：drpc 每个 `drpc.Conn` 同时只跑一个调用或流；并发 RPC 用 `drpcpool`，每次 `Dial` 建立一个独立会话，彼此互不阻塞。
+
+## 非目标与限制
+
+- **不与 TCP drpc 或其他 drpc 传输互通**；两端都必须使用 drpc-nats。
+- **不支持跨断线续传、重传、漫游或会话迁移**。NATS 连接断开会话即失败；要重试请在上层重新 `Dial` 并发起 RPC。
+- **不提供 exactly-once / 持久化**：完全依赖 core NATS 的 at-most-once 投递；不使用 JetStream。
+- **不做每条 RPC 独立 subject 路由**：会话内所有 drpc 帧都走固定的数据/控制 subject，因此 NATS 在这里是字节管道，不能按 RPC 方法做 subject 级 ACL 或按方法负载均衡。若需要这些能力，应另做“每 RPC 一 subject”的传输（见 ADR-001）。
+- **没有内建加密与对端认证**：TLS、账号与 subject 权限由 NATS 部署提供。任何能向会话 subject 发布消息的客户端都能注入帧，请用 NATS 权限把服务前缀/账号隔离开；会话 ID 使用 128 位随机数，且 listener 只向由 `sid` 派生出的 `s2c` subject 回复，避免被当作反射放大器。
+- **单连接吞吐受 NATS 客户端与服务器单连接上限约束**；需要更高并发时开多个会话。
+- **慢消费者与断线是致命错误**，不会自动降级或重试。
+
+## 测试与门禁
+
+```bash
+# 单元、生命周期、协议白盒、端到端（真实 drpc 生成代码经进程内 NATS）
+go test -count=1 ./...
+go test -race -count=1 ./...
+go vet ./...
+golangci-lint run ./...
+
+# 基准与分配预算
+go test -run '^$' -bench . -benchtime 1s -benchmem .
+go test -run '^TestBenchmarkBudgets$' -count=1 -v .
+
+# 帧解析/握手回复 fuzz（各 5 秒即可覆盖入口）
+go test -run '^$' -fuzz '^FuzzParseDataFrame$' -fuzztime 5s .
+go test -run '^$' -fuzz '^FuzzParseOpen$' -fuzztime 5s .
+go test -run '^$' -fuzz '^FuzzParseHandshakeReply$' -fuzztime 5s .
+go test -run '^$' -fuzz '^FuzzParseCredit$' -fuzztime 5s .
+```
+
+- 测试在进程内启动真实 `nats-server`（`internal/natstest`），不依赖外部服务。
+- `TestMain` 在所有测试结束后运行 `goleak`、NATS 服务端清理检查与 `internal/testgate` 资源门禁（goroutine、堆、描述符）。
+- 文档结构检查 `TestDocumentationConsistency` 校验 ADR 编号连续唯一、文档相对链接可达、CHANGELOG 含 `[Unreleased]`。
+- CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：`build`（含 `GOARCH=386` vet）、`test`（文档检查、分配预算、`-race`）、`lint`（golangci-lint v2.15.0）、`vuln`（govulncheck，固定 Go 1.27.5）。
+- 本地环境、工具链与基准基线见 [`docs/dev-environment.md`](docs/dev-environment.md)。
+
+重新生成测试用 protobuf/drpc 代码（`internal/testpb`）：
+
+```bash
+cd internal/testpb
+protoc --go_out=paths=source_relative:. --go-drpc_out=paths=source_relative:. echo.proto
+```
+
+## 文档
+
+- [`docs/protocol.md`](docs/protocol.md)：线协议规范（subject、帧格式、握手、流控、生命周期、失败模型、限制）。
+- [`docs/decisions.md`](docs/decisions.md)：架构决策记录（ADR-001 起，只追加）。
+- [`docs/dev-environment.md`](docs/dev-environment.md)：本地工具链、提交前门禁、基准基线与常见坑。
+- [`CHANGELOG.md`](CHANGELOG.md)：变更记录。
+
+## 许可证
+
+[Apache License 2.0](LICENSE)

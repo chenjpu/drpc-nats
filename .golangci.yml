@@ -1,0 +1,79 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - canonicalheader
+    - copyloopvar
+    - dupl
+    - errorlint
+    - funlen
+    - gocritic
+    - gocyclo
+    - godox
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - nolintlint
+    - prealloc
+    - predeclared
+    - revive
+    - thelper
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - wastedassign
+    - whitespace
+  settings:
+    # dupl's default threshold (150 tokens) lets near-verbatim blocks through;
+    # 100 is a ratchet, not a target.
+    dupl:
+      threshold: 100
+    errcheck:
+      check-type-assertions: true
+    # The stock thresholds (gocyclo 30, funlen off) would let the largest
+    # functions in the transport pass unseen. The known over-limit functions
+    # carry an explicit //nolint with a reason.
+    gocyclo:
+      min-complexity: 15
+    funlen:
+      lines: 100
+      statements: 60
+    # FIXME marks code that is known to be wrong; TODO stays legal.
+    godox:
+      keywords:
+        - FIXME
+    # A //nolint must name the linter and say why, and an unused one must go.
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters:
+          - dupl
+          - funlen
+          - gocyclo
+          - gosec
+          - unparam
+        path: _test.go
+      # Protocol tests deliberately build non-canonical NATS headers and
+      # malformed frames to prove the parser rejects them.
+      - linters:
+          - canonicalheader
+          - gosec
+        path: _test.go
+
+formatters:
+  enable:
+    - gci
+    - gofmt
+  exclusions:
+    generated: lax

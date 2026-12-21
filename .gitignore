@@ -1,0 +1,13 @@
+# Binaries and test output
+*.exe
+*.test
+*.out
+*.prof
+coverage.txt
+/coverage.html
+
+# Editor and OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
