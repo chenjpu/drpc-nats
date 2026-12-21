@@ -90,7 +90,7 @@ chunk_eff = min(client OPEN.chunk, server 配置的 chunk 上限, client 收到 
 | code | 名称 | 含义 |
 |---|---|---|
 | 1 | `closed` | listener 已关闭 |
-| 2 | `busy` | 会话数达到上限（原因 `too many sessions`）或 accept backlog 已满（原因 `accept backlog is full`） |
+| 2 | `busy` | 会话数达到上限（原因 `too many sessions`）、accept backlog 已满（原因 `accept backlog is full`），或 listener 正在摘流（原因 `listener is not accepting sessions`） |
 | 3 | `bad request` | 请求本身有问题（保留；listener 当前不发送） |
 | 4 | `internal` | 服务端内部错误（如订阅失败） |
 
@@ -103,7 +103,7 @@ listener 对每条投递到 open subject 的消息按顺序检查：
 1. 必须有非空 reply subject，否则丢弃并报告 `ErrProtocol`。
 2. payload 必须能按 3.2 解析为合法 `OPEN`，否则丢弃并报告 `ErrProtocol`。
 3. reply subject MUST 等于由 `prefix`、`service` 与该 `OPEN` 中的 `sid` 计算出的 `s2c`。不相等时**丢弃且不向任何 subject 发布回复**，并报告 `ErrProtocol`。这保证伪造 `OPEN` 无法诱使 listener 向任意 subject 发消息。
-4. 通过上述校验后才检查 listener 状态：已关闭回 `REFUSE closed`；活动会话数达到 `maxSessions` 回 `REFUSE busy`（`too many sessions`）；accept 队列长度达到 `acceptBacklog` 回 `REFUSE busy`（`accept backlog is full`）。被拒绝的请求不创建会话、不占用会话名额。
+4. 通过上述校验后才检查 listener 状态：已关闭回 `REFUSE closed`；正在摘流（`StopAccepting` 已生效但 `OPEN` 在此前已投递）回 `REFUSE busy`（`listener is not accepting sessions`）；活动会话数达到 `maxSessions` 回 `REFUSE busy`（`too many sessions`）；accept 队列长度达到 `acceptBacklog` 回 `REFUSE busy`（`accept backlog is full`）。被拒绝的请求不创建会话、不占用会话名额。
 5. 创建会话并订阅其 `c2s` 与 `ctrl.c2s`；订阅失败时向 `s2c` 回 `REFUSE internal` 并释放已分配的资源。
 
 ### 3.5 客户端等待与超时
@@ -221,8 +221,10 @@ NATS 发布失败会以包装后的 NATS 错误使会话失败。同一方向的
 
 - `Listen` 在返回前 `Flush` open 订阅，确保调用者随后立即 `Dial` 时订阅已生效。
 - `Accept` 返回队列中最旧的已建立会话；队列为空时阻塞。`Close` 之后 `Accept` 返回 `net.ErrClosed`。
-- `Close` 幂等并返回 `nil`：标记关闭、关闭 `closeCh` 唤醒 `Accept`、取消订阅 open subject、对当前所有会话（已接受与队列中的）调用 `Close`。已排队但未被 `Accept` 的会话也会被关闭；会话终止时自动从队列与计数中移除。
-- 会话计数在 `onOpen` 分配名额后递增，在会话终止钩子中恰好递减一次；因为会话在入队前就已计入名额，`Close` 与 `onOpen` 的竞争由 listener 互斥锁串行化。
+- `StopAccepting` 幂等，用于优雅摘流：置 draining 标记、取消 open subject 订阅并 `Flush`。返回后 NATS 不再把新 `OPEN` 路由到该 listener；同组其他 listener 照常接单，没有其他 listener 时 `Dial` 得到 no-responders。已有会话（含已建立但在 accept 队列中的会话）不受影响。置 draining 后才投递到本 listener 的 `OPEN` 回 `REFUSE busy`（`listener is not accepting sessions`）。由于 `Unsubscribe` 先在本地移除订阅，在 `Flush` 完成前与退出并发发布、已被服务器路由到本订阅的 `OPEN` 可能被本地丢弃，客户端表现为握手超时而非 `REFUSE`；摘流后新发起的 `Dial` 不受此窗口影响。
+- `ResumeAccepting` 幂等：以原 queue group 重新订阅 open subject 并等待订阅在服务器生效，然后清除 draining 标记。`Close` 之后 `StopAccepting`/`ResumeAccepting` 返回包装 `net.ErrClosed` 的 `ErrClosed`。
+- `Close` 幂等并返回 `nil`：标记关闭、关闭 `closeCh` 唤醒 `Accept`、取消订阅 open subject、对当前所有会话（已接受与队列中的）调用 `Close`。已排队但未被 `Accept` 的会话也会被关闭；会话终止时自动从队列与计数中移除。`Close` 在 draining 状态下同样有效，并会关闭全部已有会话。
+- 会话计数在 `onOpen` 分配名额后递增，在会话终止钩子中恰好递减一次；因为会话在入队前就已计入名额，`Close`/`StopAccepting` 与 `onOpen` 的竞争由 listener 互斥锁串行化。控制操作（`StopAccepting`、`ResumeAccepting`、`Close`）之间由单独的互斥锁串行化，且获取顺序固定为控制锁在前、状态锁在后。
 
 ## 8. 上限与常量
 

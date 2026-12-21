@@ -15,9 +15,10 @@
 // Package drpcnats carries the drpc wire protocol over NATS.
 //
 // The package is a transport adapter, not a new RPC protocol. Listen returns a
-// [net.Listener] whose connections are NATS sessions, and Dial returns a
-// [net.Conn] backed by a NATS session. Both implement drpc.Transport, so the
-// rest of drpc runs unchanged on top of them:
+// [Listener] (which implements [net.Listener] and adds drain controls) whose
+// connections are NATS sessions, and Dial returns a [net.Conn] backed by a NATS
+// session. Both implement drpc.Transport, so the rest of drpc runs unchanged on
+// top of them:
 //
 //	// server
 //	lis, err := drpcnats.Listen(nc, "cookies")

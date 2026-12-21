@@ -26,6 +26,7 @@ import (
 
 	"github.com/chenjpu/drpc-nats"
 	"github.com/chenjpu/drpc-nats/internal/testpb"
+	"github.com/nats-io/nats.go"
 	"storj.io/drpc"
 	"storj.io/drpc/drpcconn"
 	"storj.io/drpc/drpcerr"
@@ -107,6 +108,7 @@ func (s *echoServer) BidiStream(stream testpb.DRPCEcho_BidiStreamStream) error {
 // echoEnv runs a drpc server over a drpc-nats listener.
 type echoEnv struct {
 	*env
+	lis     drpcnats.Listener
 	impl    *echoServer
 	cancel  context.CancelFunc
 	serveCh chan error
@@ -127,7 +129,7 @@ func startEcho(t *testing.T, listenOpts ...drpcnats.Option) *echoEnv {
 	go func() {
 		serveCh <- drpcserver.New(mux).Serve(ctx, lis)
 	}()
-	ee := &echoEnv{env: e, impl: impl, cancel: cancel, serveCh: serveCh}
+	ee := &echoEnv{env: e, lis: lis, impl: impl, cancel: cancel, serveCh: serveCh}
 	t.Cleanup(ee.stop)
 	return ee
 }
@@ -453,5 +455,37 @@ func TestDRPCRefusedSurface(t *testing.T) {
 	_, err := drpcnats.Dial(ctx, nc, defaultService)
 	if !errors.Is(err, drpcnats.ErrRefused) {
 		t.Fatalf("second Dial = %v, want ErrRefused", err)
+	}
+}
+
+// TestDRPCDrainKeepsEstablishedConnection checks that draining a listener
+// under a running drpc server takes it out of rotation for new clients without
+// interrupting an established drpc connection, and that resuming puts it back.
+func TestDRPCDrainKeepsEstablishedConnection(t *testing.T) {
+	ee := startEcho(t)
+	client, _ := ee.connect()
+	if _, err := client.Unary(context.Background(), &testpb.Message{Data: []byte("before")}); err != nil {
+		t.Fatalf("Unary before drain: %v", err)
+	}
+
+	if err := ee.lis.StopAccepting(); err != nil {
+		t.Fatalf("StopAccepting: %v", err)
+	}
+	nc := ee.client()
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	if _, err := drpcnats.Dial(ctx, nc, defaultService); !errors.Is(err, nats.ErrNoResponders) {
+		t.Fatalf("Dial while drained = %v, want nats.ErrNoResponders", err)
+	}
+	if _, err := client.Unary(context.Background(), &testpb.Message{Data: []byte("during")}); err != nil {
+		t.Fatalf("Unary on established connection during drain: %v", err)
+	}
+
+	if err := ee.lis.ResumeAccepting(); err != nil {
+		t.Fatalf("ResumeAccepting: %v", err)
+	}
+	fresh, _ := ee.connect()
+	if _, err := fresh.Unary(context.Background(), &testpb.Message{Data: []byte("after")}); err != nil {
+		t.Fatalf("Unary after resume: %v", err)
 	}
 }

@@ -64,7 +64,7 @@ func (e *env) client() *nats.Conn {
 
 // listen creates a listener on the server-side connection and closes it at
 // test cleanup.
-func (e *env) listen(service string, opts ...drpcnats.Option) net.Listener {
+func (e *env) listen(service string, opts ...drpcnats.Option) drpcnats.Listener {
 	e.t.Helper()
 	lis, err := drpcnats.Listen(e.serverNC, service, opts...)
 	if err != nil {

@@ -15,9 +15,10 @@
 - **生命周期与失败语义**：本地 `Close` 幂等并保序发送 `FIN`；收到 `FIN` 后已缓冲数据仍可读完再返回 `io.EOF`；首个失败生效并唤醒阻塞的读写、释放订阅与定时器；监听 `SubscriptionClosed`、`SubscriptionSlowConsumer` 与 NATS 连接 `CLOSED`。
 - **心跳与空闲检测**：客户端按间隔发送 `PING`，服务端回 `PONG`；任一方向超过空闲超时无入站帧即以 `ErrIdleTimeout` 失败；两者可同时关闭。
 - **Listener 限额与队列**：`WithMaxSessions`、`WithAcceptBacklog`、`WithQueueGroup`；超出限额回 `REFUSE busy`，关闭后回 `REFUSE closed`；`Close` 同时关闭已接受与排队中的会话。
+- **优雅摘流（ADR-015）**：`Listen` 返回 `Listener` 接口（内嵌 `net.Listener`），新增幂等的 `StopAccepting()` / `ResumeAccepting()`：摘流会取消 open subject 订阅并 `Flush`，新客户端不再被路由到该 listener（无其他 listener 时 `Dial` 返回包装 `nats.ErrNoResponders`），已有会话（含排队待 `Accept` 的会话）不受影响，摘流时已在投递中的 `OPEN` 回 `REFUSE busy`（`listener is not accepting sessions`）；`Close` 后两方法返回包装 `net.ErrClosed` 的 `ErrClosed`。
 - **选项与错误**：`WithPrefix`、`WithChunkSize`、`WithWindow`、`WithMaxSessions`、`WithAcceptBacklog`、`WithHandshakeTimeout`、`WithHeartbeatInterval`、`WithSessionIdleTimeout`、`WithQueueGroup`、`WithErrorHandler`；导出 `ErrClosed`、`ErrProtocol`、`ErrRefused`、`ErrIdleTimeout`、`ErrSlowConsumer` 与对应默认值常量。
-- **测试与门禁**：进程内真实 `nats-server` 的单元、生命周期、白盒协议注入与端到端 drpc 测试（一元、客户端/服务端/双向流、元数据、`drpcerr`、取消、`drpcpool`、5 条并发连接、优雅关闭、被拒绝请求）；四个帧解析 fuzz 目标；`TestMain` 的 `goleak`、NATS 清理与资源门禁；基准与 `TestBenchmarkBudgets` 分配预算；`TestDocumentationConsistency` 文档一致性检查。
-- **工程与文档**：`.golangci.yml`、`.github/workflows/ci.yml`（`build` 含 `GOARCH=386` vet，`test` 含文档检查、分配预算与 `-race`，`lint` 为 golangci-lint v2.15.0，`vuln` 固定 Go 1.27.5）、`README.md`、`docs/protocol.md`、`docs/decisions.md`（ADR-001 ~ ADR-014）、`docs/dev-environment.md`、Apache-2.0 `LICENSE`。
+- **测试与门禁**：进程内真实 `nats-server` 的单元、生命周期（含摘流/恢复并发压力、摘流后关闭与关闭后契约）、白盒协议注入（含摘流期间在途 `OPEN` 回 `REFUSE busy`）与端到端 drpc 测试（一元、客户端/服务端/双向流、元数据、`drpcerr`、取消、`drpcpool`、5 条并发连接、优雅关闭、被拒绝请求、摘流期间已有连接继续服务）；四个帧解析 fuzz 目标；`TestMain` 的 `goleak`、NATS 清理与资源门禁；基准与 `TestBenchmarkBudgets` 分配预算；`TestDocumentationConsistency` 文档一致性检查。
+- **工程与文档**：`.golangci.yml`、`.github/workflows/ci.yml`（`build` 含 `GOARCH=386` vet，`test` 含文档检查、分配预算与 `-race`，`lint` 为 golangci-lint v2.15.0，`vuln` 固定 Go 1.27.5）、`README.md`、`docs/protocol.md`、`docs/decisions.md`（ADR-001 ~ ADR-015）、`docs/dev-environment.md`、Apache-2.0 `LICENSE`。
 - **默认值核对（ADR-014）**：`DefaultChunkSize`（64 KiB）与 `DefaultWindow`（4 MiB）沿用 drpc `drpcwire` 的默认分片与最大缓冲上限；其余参数在 drpc 中无对应定义，沿用本项目建议值。新增 `TestDefaults` 锁定默认常量与 `drpcwire.SplitData` 的对应关系。
 
 ### 已知限制

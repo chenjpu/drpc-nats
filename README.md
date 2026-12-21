@@ -35,7 +35,7 @@ pb.Client ── drpcconn.Conn ── drpc-nats session ═══ NATS ═══
 go get github.com/chenjpu/drpc-nats
 ```
 
-服务端：`Listen` 返回一个普通的 `net.Listener`，直接交给 `drpcserver.Serve`。`Serve` 在 `ctx` 取消时会关闭 listener 并等待所有会话退出。
+服务端：`Listen` 返回 `drpcnats.Listener`（内嵌 `net.Listener`），可以直接交给 `drpcserver.Serve`。`Serve` 在 `ctx` 取消时会关闭 listener 并等待所有会话退出。需要优雅摘流时，在实例不再接收新流量时调用 `lis.StopAccepting()`：它把本实例移出 queue group，新客户端不会再被路由过来，而已有会话继续服务（见 [API](#api)）。
 
 ```go
 nc, err := nats.Connect(nats.DefaultURL)
@@ -97,11 +97,25 @@ client := testpb.NewDRPCEchoClient(conn)
 ## API
 
 ```go
-func Listen(nc *nats.Conn, service string, opts ...Option) (net.Listener, error)
+type Listener interface {
+	net.Listener
+	StopAccepting() error
+	ResumeAccepting() error
+}
+
+func Listen(nc *nats.Conn, service string, opts ...Option) (Listener, error)
 func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (net.Conn, error)
 ```
 
-`Listen` 返回的 listener 的 `Accept` 返回 `net.Conn`；`Close` 幂等，取消订阅 open subject，并关闭该 listener 已创建的全部会话（包括已接受和尚未接受的），但不会关闭借用的 `*nats.Conn`。`Dial` 返回的 `net.Conn` 完整支持 `Read`/`Write`/`Close` 与三个 deadline 方法，`Close` 幂等且不影响共享的 `*nats.Conn`。
+`Listen` 返回的 `Listener` 的 `Accept` 返回 `net.Conn`；`Close` 幂等，取消订阅 open subject，并关闭该 listener 已创建的全部会话（包括已接受和尚未接受的），但不会关闭借用的 `*nats.Conn`。
+
+摘流与恢复（ADR-015）：
+
+- `StopAccepting` 幂等：取消 open subject 的 queue group 订阅并 `Flush`，返回后 NATS 不再把新 `OPEN` 路由到本 listener。同服务同组的其他 listener 照常接单；没有其他 listener 时，新 `Dial` 返回包装 `nats.ErrNoResponders` 的错误。它**不关闭已有会话**，包括已建立但尚未被 `Accept` 取走的会话；若某条 `OPEN` 在摘流发生时已经投递到本 listener，则回 `REFUSE busy`（原因 `listener is not accepting sessions`）。
+- `ResumeAccepting` 幂等：以原 queue group 重新订阅 open subject 并等待订阅生效；之后新 `Dial` 重新有机会落到本 listener。
+- `Close` 之后调用 `StopAccepting` 或 `ResumeAccepting` 返回包装 `net.ErrClosed` 的 `ErrClosed`；在摘流状态下直接 `Close` 仍会关闭全部会话。已有会话不会迁移到其他 listener；要交给其他实例需由客户端重新 `Dial`（`drpcpool` 会跳过已关闭的连接）。
+
+`Dial` 返回的 `net.Conn` 完整支持 `Read`/`Write`/`Close` 与三个 deadline 方法，`Close` 幂等且不影响共享的 `*nats.Conn`。
 
 | 选项 | 默认值 | 适用方 | 说明 |
 |---|---|---|---|
@@ -126,7 +140,7 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 - **基于 credit 的字节级流控**：发送方的初始 credit 为 0，只由接收方的 `CREDIT` 帧增长；接收方保证未读缓冲不超过自己宣告的窗口，应用 `Read` 消费数据后按阈值归还 credit。`CREDIT` 使发送方 credit 超过 1 GiB，或对端发送超过窗口的数据，都是协议错误。
 - **半关闭与排空**：本地 `Close` 会先等待已进入 `Write` 的分片按序发出，再发送 `FIN`，随后释放订阅与定时器；收到对端 `FIN` 后已缓冲的数据仍可读完，之后 `Read` 返回 `io.EOF`，再 `Write` 返回 `ErrClosed`。
 - **失败即整条会话**：首个失败生效（本地已正常关闭除外），阻塞中的 `Read`/`Write` 被唤醒并返回该错误，随后以同样错误经由 `WithErrorHandler` 报告一次。NATS 连接关闭/排空、订阅关闭映射为 `ErrClosed`，NATS 判定订阅为慢消费者（开始丢消息）映射为 `ErrSlowConsumer`。
-- **服务端会话粘性**：一个会话从建立到结束只属于接收 `OPEN` 的那个 listener。多个 listener 使用相同服务名与 queue group 时，NATS 会把不同的 `OPEN` 分摊给它们；这是无状态的分摊，不是同一会话的迁移。
+- **服务端会话粘性**：一个会话从建立到结束只属于接收 `OPEN` 的那个 listener。多个 listener 使用相同服务名与 queue group 时，NATS 会把不同的 `OPEN` 随机分摊给它们；这是无状态的分摊，不是同一会话的迁移，也不提供最少连接或加权策略。`StopAccepting` 只把 listener 移出 queue group，不影响已有会话。
 - **并发模型**：drpc 每个 `drpc.Conn` 同时只跑一个调用或流；并发 RPC 用 `drpcpool`，每次 `Dial` 建立一个独立会话，彼此互不阻塞。
 
 ## 非目标与限制
@@ -138,6 +152,7 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 - **没有内建加密与对端认证**：TLS、账号与 subject 权限由 NATS 部署提供。任何能向会话 subject 发布消息的客户端都能注入帧，请用 NATS 权限把服务前缀/账号隔离开；会话 ID 使用 128 位随机数，且 listener 只向由 `sid` 派生出的 `s2c` subject 回复，避免被当作反射放大器。
 - **单连接吞吐受 NATS 客户端与服务器单连接上限约束**；需要更高并发时开多个会话。
 - **慢消费者与断线是致命错误**，不会自动降级或重试。
+- **不内建健康检查探针、加权/最少连接调度或自动故障转移**：queue group 只做随机分摊；`StopAccepting` 提供由外部探针或编排系统驱动的摘流，已有会话不迁移，`Dial` 在被拒绝或无人监听时也不会自动改投其他服务。
 
 ## 测试与门禁
 

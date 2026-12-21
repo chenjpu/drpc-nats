@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 开发中（未发布），ADR-001 ~ ADR-014 |
+| 状态 | 开发中（未发布），ADR-001 ~ ADR-015 |
 | 格式 | 每条记录：状态、背景、决策、后果、已否决的备选 |
 | 相关文档 | [protocol.md](protocol.md)、[dev-environment.md](dev-environment.md)、[README](../README.md) |
 
@@ -377,3 +377,34 @@
 - 把 `drpcwire.NewWriter` 的 4 KiB 当作分片默认值：语义不同，且会把 NATS 消息数放大约 16 倍。
 - 把 `InactivityTimeout` 的默认 0 当作空闲超时默认值：那会让半开连接永远挂起；本项目的空闲检测默认开启，并允许用户显式同时设为 0 关闭。
 - 把 `drpcwire.Reader` 的初始缓冲 `4096` 当作窗口默认值：它只是按需增长的起始容量，不是上限；4 KiB 窗口会让稍大的 drpc 包反复等待 credit 往返。
+
+---
+
+## ADR-015 Listener 提供 `StopAccepting`/`ResumeAccepting` 优雅摘流，`Listen` 返回 `Listener` 接口
+
+**状态**：采纳（补充 ADR-009 的 queue group 负载分摊；不修改 ADR-009 的记录）。
+
+**背景**：在 TCP/Kubernetes 部署里，readiness 探针失败会让 Service 端点摘除该实例，新连接不再进入，而已有连接可以继续跑完；`drpc-nats` 原先只有 `Close`，它会同时关闭所有已有会话，无法表达“还在服务、但别再给我新会话”。由于 NATS queue group 的成员资格完全由 open subject 的订阅决定，外部探针失败对订阅没有任何影响，读就绪与优雅下线缺少库层面的落点。另一方面，`Listen` 原先返回 `net.Listener`，即使给具体类型加方法，调用方也只能通过匿名接口断言才能使用。
+
+**决策**：
+
+- 导出 `Listener` 接口，内嵌 `net.Listener` 并增加 `StopAccepting() error` 与 `ResumeAccepting() error`；`Listen` 的返回类型改为 `Listen(...) (Listener, error)`。由于 `Listener` 实现 `net.Listener`，现有的 `drpcserver.Serve(ctx, lis)` 与把结果赋给 `net.Listener` 的调用方不需要改动。项目尚未发布，按 README 的“v0.1.0 前 API 可能调整”处理。
+- `StopAccepting` 幂等：置 draining 标记、取消 open subject 的 queue group 订阅并 `FlushTimeout`，返回后 NATS 不再把新 `OPEN` 路由到本 listener。同组其他 listener 继续接单；没有其他 listener 时 `Dial` 得到 `nats.ErrNoResponders`。它不关闭任何已有会话，包括已经建立但尚在 accept 队列中的会话。draining 标记生效后才被投递到 `onOpen` 的 `OPEN` 回 `REFUSE busy`（`listener is not accepting sessions`），不创建会话、不占名额。
+- `ResumeAccepting` 幂等：以原 queue group 重新 `QueueSubscribe` 并等待 `Flush` 生效，再清除 draining 标记。`Close` 之后两个方法返回包装 `net.ErrClosed` 的 `ErrClosed`。
+- `Close` 语义不变，且在 draining 状态下仍然关闭全部会话并释放订阅。
+- 并发：新增 `ctlMu` 串行化 `StopAccepting`、`ResumeAccepting`、`Close` 对 open 订阅的修改，获取顺序固定为 `ctlMu` 在前、`mu` 在后；`onOpen` 仍只取 `mu`，不会与控制操作互相等待。`FlushTimeout` 复用 `handshakeTimeout`。
+
+**后果**：
+
+- 编排侧（或进程内健康检查）可以在实例不再接收新流量时调用 `StopAccepting`，让 NATS 负责把新会话路由到其他实例，同时让已有 drpc 会话和排队会话继续完成；恢复接收时调用 `ResumeAccepting`。
+- 该能力是“停止接新会话”的原语，不会自动感知业务健康，也不主动迁移已有会话：把 readiness 探针与 `StopAccepting` 串起来仍是部署方的责任。
+- `StopAccepting` 返回后新发起的 `Dial` 不会被路由到本 listener；但并发窗口内已被 NATS 路由、随后又在 `nats.go` 本地取消订阅时被丢弃的 `OPEN` 会表现为握手超时而非 `REFUSE`。这是 `Unsubscribe` 先本地移除订阅的固有窗口，摘流调用里的 `Flush` 把窗口限制在一次往返内。
+- 摘流后若同组没有其他 listener，`Dial` 返回 `nats.ErrNoResponders`；客户端需要重试或由上层探活决定何时再拨号。
+- 每次摘流/恢复各增加一次 NATS `Flush` 往返；摘流是低频控制操作，不影响数据路径。
+
+**已否决**：
+
+- 复用 `Close` 实现摘流：会直接切断全部已有会话，与优雅下线相反。
+- 保留 open 订阅并在 `onOpen` 中一律回 `REFUSE`：queue group 会把 `OPEN` 投给该成员后拒绝，既抢走同组健康实例的流量，又让客户端收到失败而不是被路由到其他实例。
+- 只给具体类型加方法但保持 `Listen` 返回 `net.Listener`：调用方必须依赖匿名接口断言，API 不可发现。
+- 新增独立的 drain 超时、拒绝码或协议字段：摘流不改变线协议，`REFUSE busy` 已有语义足够；等待已有会话结束属于调用方（如 `Close` 或进程退出）的编排决策。

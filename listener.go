@@ -24,21 +24,49 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+// Listener is a NATS transport listener. It implements [net.Listener], so it
+// plugs directly into drpcserver.Serve, and adds drain controls that stop new
+// sessions from being routed to this listener without closing the sessions it
+// already has.
+type Listener interface {
+	net.Listener
+
+	// StopAccepting unsubscribes from the open subject, taking the listener
+	// out of its NATS queue group so no new sessions are routed to it.
+	// Existing sessions, including established sessions not yet returned by
+	// Accept, continue to work. StopAccepting is idempotent and returns
+	// [ErrClosed] after Close.
+	StopAccepting() error
+
+	// ResumeAccepting puts a listener stopped by StopAccepting back into its
+	// queue group and waits until the open subscription is active. It is a
+	// no-op on a listener that is already accepting and returns [ErrClosed]
+	// after Close.
+	ResumeAccepting() error
+}
+
 // listener accepts sessions opened on the NATS open subject. It implements
-// net.Listener, so it plugs directly into drpcserver.Serve.
+// Listener (and therefore net.Listener), so it plugs directly into
+// drpcserver.Serve.
 type listener struct {
 	nc          *nats.Conn
 	cfg         config
 	service     string
 	openSubject string
+	queueGroup  string
 	chunkSize   int
 	sub         *nats.Subscription
 
 	acceptWake chan struct{}
 	closeCh    chan struct{}
 
+	// ctlMu serializes changes to the open subscription made by StopAccepting,
+	// ResumeAccepting, and Close. It is always taken before mu.
+	ctlMu sync.Mutex
+
 	mu       sync.Mutex
 	closed   bool
+	draining bool
 	active   int
 	sessions map[*session]struct{}
 	accepted map[*session]bool
@@ -46,17 +74,19 @@ type listener struct {
 }
 
 // Listen subscribes to session opens for service on nc and returns a
-// [net.Listener] whose connections are NATS sessions. The listener borrows nc
-// and never closes it.
+// [Listener] whose connections are NATS sessions. The listener borrows nc and
+// never closes it.
 //
 // service is a single NATS subject token; the open subject is
 // "<prefix>.<service>". The listener joins a NATS queue group on that subject
 // so several listeners of the same service share incoming opens; the queue
 // group defaults to service and can be changed with [WithQueueGroup].
 //
-// Closing the listener unsubscribes the open subject and closes every session
-// the listener created, accepted or not.
-func Listen(nc *nats.Conn, service string, opts ...Option) (net.Listener, error) {
+// StopAccepting takes the listener out of the queue group without disturbing
+// its existing sessions, and ResumeAccepting puts it back. Closing the listener
+// unsubscribes the open subject and closes every session the listener created,
+// accepted or not.
+func Listen(nc *nats.Conn, service string, opts ...Option) (Listener, error) {
 	if nc == nil {
 		return nil, errors.New("drpcnats: nil NATS connection")
 	}
@@ -89,25 +119,35 @@ func Listen(nc *nats.Conn, service string, opts ...Option) (net.Listener, error)
 		sessions:    make(map[*session]struct{}),
 		accepted:    make(map[*session]bool),
 	}
-
-	queue := cfg.queueGroup
-	if queue == "" {
-		queue = service
+	l.queueGroup = cfg.queueGroup
+	if l.queueGroup == "" {
+		l.queueGroup = service
 	}
-	sub, err := nc.QueueSubscribe(l.openSubject, queue, l.onOpen)
-	if err != nil {
-		return nil, fmt.Errorf("drpcnats: subscribe open subject: %w", err)
-	}
-	l.sub = sub
 
 	// The open subscription must be active on the NATS server before Listen
 	// returns, otherwise a Dial that follows immediately could publish OPEN
 	// before anyone is listening.
-	if err := nc.FlushTimeout(cfg.handshakeTimeout); err != nil {
-		_ = sub.Unsubscribe()
-		return nil, fmt.Errorf("drpcnats: activate open subscription: %w", err)
+	sub, err := l.subscribeOpen()
+	if err != nil {
+		return nil, fmt.Errorf("drpcnats: %w", err)
 	}
+	l.sub = sub
 	return l, nil
+}
+
+// subscribeOpen creates the queue subscription on the open subject and waits
+// until NATS has activated it, so a Dial issued right after the caller returns
+// can see the listener.
+func (l *listener) subscribeOpen() (*nats.Subscription, error) {
+	sub, err := l.nc.QueueSubscribe(l.openSubject, l.queueGroup, l.onOpen)
+	if err != nil {
+		return nil, fmt.Errorf("subscribe open subject: %w", err)
+	}
+	if err := l.nc.FlushTimeout(l.cfg.handshakeTimeout); err != nil {
+		_ = sub.Unsubscribe()
+		return nil, fmt.Errorf("activate open subscription: %w", err)
+	}
+	return sub, nil
 }
 
 // onOpen handles one OPEN message on the shared open subject. It runs on the
@@ -130,6 +170,12 @@ func (l *listener) onOpen(msg *nats.Msg) {
 	if l.closed {
 		l.mu.Unlock()
 		l.refuse(subj.s2c, refuseClosed, "listener is closed")
+		return
+	}
+	if l.draining {
+		// The open was already in flight when StopAccepting unsubscribed.
+		l.mu.Unlock()
+		l.refuse(subj.s2c, refuseBusy, "listener is not accepting sessions")
 		return
 	}
 	if l.active >= l.cfg.maxSessions {
@@ -302,10 +348,88 @@ func (l *listener) Accept() (net.Conn, error) {
 	}
 }
 
+// StopAccepting takes the listener out of its queue group by unsubscribing the
+// open subject, so NATS stops routing new session opens to it. Sessions that
+// already exist, including established sessions waiting for Accept, are not
+// affected. An open already delivered when StopAccepting takes effect is
+// refused with a busy reason.
+//
+// StopAccepting is idempotent and returns [ErrClosed] after Close.
+func (l *listener) StopAccepting() error {
+	l.ctlMu.Lock()
+	defer l.ctlMu.Unlock()
+
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return ErrClosed
+	}
+	if l.draining {
+		l.mu.Unlock()
+		return nil
+	}
+	l.draining = true
+	sub := l.sub
+	l.sub = nil
+	l.mu.Unlock()
+
+	if sub != nil {
+		if err := sub.Unsubscribe(); err != nil {
+			return fmt.Errorf("drpcnats: stop accepting: %w", err)
+		}
+	}
+	// Returning before NATS has processed the UNSUB would let an immediately
+	// following Dial still be routed here and dropped locally, stalling until
+	// the handshake timeout.
+	if err := l.nc.FlushTimeout(l.cfg.handshakeTimeout); err != nil {
+		return fmt.Errorf("drpcnats: stop accepting: %w", err)
+	}
+	return nil
+}
+
+// ResumeAccepting rejoins the listener's queue group and waits until the open
+// subscription is active, undoing StopAccepting. It is a no-op on a listener
+// that is already accepting and returns [ErrClosed] after Close.
+func (l *listener) ResumeAccepting() error {
+	l.ctlMu.Lock()
+	defer l.ctlMu.Unlock()
+
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return ErrClosed
+	}
+	if !l.draining {
+		l.mu.Unlock()
+		return nil
+	}
+	l.mu.Unlock()
+
+	sub, err := l.subscribeOpen()
+	if err != nil {
+		return fmt.Errorf("drpcnats: resume accepting: %w", err)
+	}
+
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = sub.Unsubscribe()
+		return ErrClosed
+	}
+	l.sub = sub
+	l.draining = false
+	l.mu.Unlock()
+	return nil
+}
+
 // Close closes the listener: it stops accepting opens, unsubscribes the open
 // subject, and closes every session the listener created. It is idempotent and
-// does not close the borrowed NATS connection.
+// does not close the borrowed NATS connection. It also works while the listener
+// is stopped with StopAccepting.
 func (l *listener) Close() error {
+	l.ctlMu.Lock()
+	defer l.ctlMu.Unlock()
+
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -313,6 +437,8 @@ func (l *listener) Close() error {
 	}
 	l.closed = true
 	close(l.closeCh)
+	sub := l.sub
+	l.sub = nil
 	sessions := make([]*session, 0, len(l.sessions))
 	for s := range l.sessions {
 		sessions = append(sessions, s)
@@ -320,8 +446,8 @@ func (l *listener) Close() error {
 	l.acceptQ = nil
 	l.mu.Unlock()
 
-	if l.sub != nil {
-		_ = l.sub.Unsubscribe()
+	if sub != nil {
+		_ = sub.Unsubscribe()
 	}
 	for _, s := range sessions {
 		_ = s.Close()
