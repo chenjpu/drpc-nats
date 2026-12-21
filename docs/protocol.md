@@ -110,7 +110,7 @@ listener 对每条投递到 open subject 的消息按顺序检查：
 
 - 客户端等待 `ACCEPT`/`REFUSE` 的时间同时受调用方 `ctx` 与 `handshakeTimeout` 约束，先到者生效：`ctx` 先结束返回 `ctx.Err()`；握手超时返回包装 `context.DeadlineExceeded` 的错误。
 - NATS 服务器在 open subject 上没有任何订阅者时，会向 reply subject 返回带 `Status: 503` 头、空负载的“no responders”状态消息。客户端把它识别为无人监听（负载为 `nil`）并返回包装 `nats.ErrNoResponders` 的错误，而不是协议错误。空负载但**不带** Status 头的回复仍是协议错误（`empty handshake reply`）。
-- 握手期间到达 `s2c` 的回复帧只允许是 `ACCEPT` 或 `REFUSE`。其他类型、截断、版本错误、越界的回复都是协议错误并终止本次握手。
+- 握手期间到达 `s2c` 的回复帧只允许是 `ACCEPT` 或 `REFUSE`。其他类型、截断、版本错误、越界或超长（`REFUSE` 超过 259 字节）的回复都是协议错误并终止本次握手。
 - 握手失败或超时的客户端 MUST 释放已建立的订阅并取消定时器，不留下后台 goroutine。
 
 ## 4. 数据帧（c2s / s2c）
@@ -207,7 +207,7 @@ NATS 发布失败会以包装后的 NATS 错误使会话失败。同步发布的
 
 1. 在锁内置 `localClosed` 并唤醒所有等待者（阻塞在 credit 上的 `Write`、阻塞的 `Read`、deadline 等待者）。
 2. 取得发送串行锁，等待已经开始排版的 `Write` 把当前分片发布完；若仍有待发布字节，先将其发布为 DATA 帧，保证 `FIN` 不会越过仍在发送的数据。
-3. 若会话已建立、尚未发送过 FIN 且没有失败，分配下一个 `sseq` 并尽力在数据 subject 上发布 `FIN`（发布失败被忽略——对端可能已经消失）。失败或从未建立的会话不发 FIN。
+3. 若会话已建立、尚未发送过 FIN 且没有失败，分配下一个 `sseq` 并尽力在数据 subject 上发布 `FIN`（发布失败不使 `Close` 失败——对端可能已经消失——但会经 `WithErrorHandler` 报告）。失败或从未建立的会话不发 FIN。
 4. `terminate`：幂等释放订阅（取消订阅并关闭状态 watcher）、停止定时器、关闭 `done`、调用 listener 的移除钩子（服务端会话）。正常关闭不触发错误处理回调。
 
 `Close` 之后本地 `Read`/`Write` 返回 `ErrClosed`。
@@ -225,7 +225,7 @@ NATS 发布失败会以包装后的 NATS 错误使会话失败。同步发布的
 - `ErrIdleTimeout`：第 6 节的空闲超时。
 - `ErrClosed`：本地 `Close`；NATS 连接关闭或排空；会话的数据订阅被关闭（`SubscriptionClosed`）；数据订阅被 NATS 判为慢消费者（`SubscriptionSlowConsumer`）时映射为 `ErrSlowConsumer`。会话用一个 `watch` goroutine 同时监听数据订阅的状态事件与 NATS 连接的 `CLOSED` 状态；会话终止时退出。
 - `ErrRefused` / `nats.ErrNoResponders` / `context.DeadlineExceeded`：仅由 `Dial` 握手返回，不进入已建立会话。
-- 发布失败（例如 NATS 连接断开后的 `Publish`）以 `drpcnats: publish: <NATS 错误>` 包装并使会话失败；`errors.Is` 保留对底层 NATS 错误的匹配。
+- 发布失败（例如 NATS 连接断开后的 `Publish`）以 `drpcnats: publish: <NATS 错误>` 包装并使会话失败；`errors.Is` 保留对底层 NATS 错误的匹配。`REFUSE` 与 `Close` 时的 `FIN` 发布失败不会使握手/`Close` 返回该错误，但同样经 `WithErrorHandler` 报告。`WithErrorHandler` 回调自身 panic 会被隔离在该回调边界（恢复并计数），不会拖垮 NATS 调度 goroutine。
 
 ### 7.4 Listener 生命周期
 
@@ -251,6 +251,7 @@ NATS 发布失败会以包装后的 NATS 错误使会话失败。同步发布的
 | 默认 accept backlog | 64 | 每个 listener；本项目建议值 |
 | 默认握手超时 | 5s | 本项目建议值 |
 | 默认心跳 / 空闲超时 | 20s / 60s | 客户端发心跳；双向空闲检测；本项目建议值 |
+| 超时选项上限 | 约 292 年（`MaxInt64` 纳秒取整到毫秒） | 握手、心跳、空闲超时超过即在入口拒绝 |
 
 默认值的来源核对见 [decisions.md](decisions.md) 的 ADR-014：分片与窗口沿用 drpc 的 `drpcwire` 默认值，其余参数在 drpc 中无对应定义，按本项目建议值处理。
 
@@ -259,5 +260,9 @@ NATS 发布失败会以包装后的 NATS 错误使会话失败。同步发布的
 - **防反射**：listener 只向由 `sid` 派生的 `s2c` 发布回复；reply subject 不匹配的 `OPEN` 被静默丢弃。
 - **会话 ID 不可预测**：`sid` 为 128 位随机数，降低他人猜测并注入/抢答会话 subject 的可能，但它**不是认证机制**。
 - **subject 注入**：`service` 与 `prefix` 在入口按严格字符集校验，派生的 subject 不可能包含通配符或跨越 token。
-- **边界检查**：所有帧先校验长度、类型与数值范围再使用；序号与 credit 运算在溢出前检查上限（`credit + amount > 1 GiB`）。
-- **拒绝服务面**：任何能向会话 subject 发布的客户端都能使会话失败或占用 listener 名额；需要隔离时用 NATS 账号/权限把不同服务的 subject 命名空间分开，并为 listener 设置合适的 `WithMaxSessions` 与 `WithAcceptBacklog`。`WithErrorHandler` 不得阻塞，因为它在 NATS 调度 goroutine 上调用。
+- **边界检查**：所有帧先校验长度、类型与数值范围再使用；序号与 credit 运算在溢出前检查上限（`credit + amount > 1 GiB`）；入站 `REFUSE` 超过 259 字节（3 字节头 + 256 字节原因）按协议错误处理，避免对端用超长原因放大错误字符串。
+- **会话 ID 的生成**：`sid` 由 `crypto/rand.Read` 生成 16 字节随机数；随机源失败时 `Dial` 返回错误且不发布任何 NATS 消息，不 panic。
+- **拒绝服务面**：任何能向会话 subject 发布的客户端都能使会话失败或占用 listener 名额；需要隔离时用 NATS 账号/权限把不同服务的 subject 命名空间分开，并为 listener 设置合适的 `WithMaxSessions` 与 `WithAcceptBacklog`。`WithErrorHandler` 不得阻塞，因为它在 NATS 调度 goroutine 上调用；回调自身 panic 会在回调边界被恢复并计数，但库不做日志或限流，速率控制属于部署侧日志策略。
+- **超时选项**：握手、心跳与空闲超时在 `Listen`/`Dial` 入口校验为正且不超过 `MaxInt64` 纳秒取整到毫秒，防止与 `time.Now()` 相加时溢出。
+
+漏洞报告渠道与完整已知边界见仓库根目录的 [SECURITY.md](../SECURITY.md)。

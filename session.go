@@ -327,9 +327,7 @@ func (s *session) fail(err error) {
 
 // report passes a background error to the configured handler.
 func (s *session) report(err error) {
-	if s.cfg.onError != nil && err != nil {
-		s.cfg.onError(err)
-	}
+	reportError(s.cfg.onError, err)
 }
 
 // terminate releases the session's subscriptions and timers exactly once and
@@ -822,9 +820,13 @@ func (s *session) Close() error {
 	}
 	s.mu.Unlock()
 	if sendFin {
-		// Best effort: the peer may already be gone. FIN consumes a sequence
-		// number so a trailing frame after FIN is still detectable as a gap.
-		_ = s.nc.Publish(s.dataSubject(), newFinFrame(seq))
+		// FIN consumes a sequence number so a trailing frame after FIN is still
+		// detectable as a gap. The peer may already be gone, so Close does not
+		// fail; a publish error is still reported so a broken NATS connection
+		// does not hide the lost FIN.
+		if err := s.nc.Publish(s.dataSubject(), newFinFrame(seq)); err != nil {
+			s.report(publishError(err))
+		}
 	}
 	s.sendMu.Unlock()
 

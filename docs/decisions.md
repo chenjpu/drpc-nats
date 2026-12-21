@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 开发中（未发布），ADR-001 ~ ADR-018 |
+| 状态 | 开发中（未发布），ADR-001 ~ ADR-019 |
 | 格式 | 每条记录：状态、背景、决策、后果、已否决的备选 |
 | 相关文档 | [protocol.md](protocol.md)、[deployment.md](deployment.md)、[benchmarks.md](benchmarks.md)、[dev-environment.md](dev-environment.md)、[README](../README.md) |
 
@@ -237,7 +237,7 @@
 
 ## ADR-010 默认参数与硬边界
 
-**状态**：采纳。
+**状态**：采纳（握手/心跳/空闲超时的上限与入站 `REFUSE` 长度校验由 ADR-019 补充；其余不变）。
 
 **背景**：需要一组对中小规模 RPC 合理、同时不会让单个错误或恶意帧耗尽内存的默认值。
 
@@ -321,7 +321,7 @@
 
 ## ADR-013 测试基建、白盒协议注入、fuzz 与分配预算
 
-**状态**：采纳。
+**状态**：采纳（安全/鲁棒性测试、fuzz 种子与 CI/nightly 门禁由 ADR-019 扩充；其余不变）。
 
 **背景**：传输层的错误大多只在竞态、畸形输入或资源泄漏时出现；仅靠正常路径的往返测试不足以支撑可靠性声明。
 
@@ -545,3 +545,47 @@
 - 用 NATS header 携带帧头或 `PublishMsg` 试图零拷贝：DATA 帧保持纯 PUB（无 NATS header）是协议约束，且 `PublishMsg` 与 `Publish` 同样复制负载，不能消除发送端复制。
 - 把默认分片改成 256 KiB 或更大窗口：默认值对齐 drpc `drpcwire`（ADR-014）；扫描收益有限且增加帧粒度对大包的等待/重排成本，按需通过选项启用即可。
 - 在 `Write` 中固定等满一个分片才发布：会让小帧等待 100 µs 或更久，破坏一元 RPC 延迟；改为“小写入同步发布、大写入/已有挂起时合并”的双路径。
+
+---
+
+## ADR-019 非功能需求对齐 connectnats-go：安全、性能、GC 与鲁棒性
+
+**状态**：采纳（补充 ADR-010 的数值上限与入站 `REFUSE` 长度校验，扩充 ADR-013 的测试、fuzz 与 CI/nightly 门禁；不改变线协议版本、默认参数与公开 API 语义）。
+
+**背景**：功能与数据路径优化（ADR-018）完成后，对照同作者的 `connectnats-go`（1.0.3 / 1.1.0）复核安全、性能、GC、鲁棒性四类非功能需求。逐项对照后确认：数据路径预算、默认值、分配闸门与 soak 已具备；缺口集中在错误回调的 panic 隔离、入站 `REFUSE` 长度上限、超时选项的数值上限、发布失败的可观测性、安全策略文档与 nightly/供应链门禁。
+
+**决策**：
+
+1. **安全**
+   - 新增根 `SECURITY.md`：支持范围、私密报告渠道（GitHub Security Advisories 与 `[drpc-nats security]` 邮件前缀）、3 个工作日确认、已知边界与供应链说明；纳入 `TestDocumentationConsistency` 的链接与 ADR 引用检查。
+   - `WithErrorHandler` 回调 panic 隔离：`reportError` 在回调边界 `defer recover()` 并递增内部计数 `errorHandlerPanics`（仅测试可读），`listener.report` 与 `session.report` 共用；只保护用户回调，库自身的 panic 不被吞掉。
+   - `parseRefuse` 拒绝长度超过 `maxRefuseBytes`（259）的入站 `REFUSE`，返回 `ErrProtocol`，避免对端用超长 reason 放大错误字符串与解析成本。
+   - `REFUSE` 发布失败与 `Close` 时 `FIN` 发布失败不再静默忽略：经 `WithErrorHandler` 以 `publishError` 报告；`Close` 仍返回 `nil`（对端可能已消失）。
+   - 数值选项上限：握手超时、心跳、空闲超时不得超过 `maxTimeout`（`MaxInt64` 纳秒取整到毫秒，约 292 年），在 `Listen`/`Dial` 入口拒绝，避免与 `time.Now()` 相加时溢出。
+   - 会话 ID 抽为 `newSessionID()`：`crypto/rand.Read` 失败时 `Dial` 返回错误且不发布任何 NATS 消息。与 `connectnats-go` 对路由标识“随机源失败直接 panic”的策略不同：这里已有 error 返回路径，且 `crypto/rand.Read` 文档上不失败，保留 error 更符合 Go 习惯，并写入 `SECURITY.md`。
+   - 既有的入站上限保持不变：窗口 ≤ 1 GiB、分片 ≤ 16 MiB、credit 累计 ≤ 1 GiB、序号溢出检查、`OPEN` 的 reply subject 必须等于派生的 `s2c`。`connectnats-go` 的“micro 回复拒绝 `$SYS` 等系统命名空间”在本项目不适用：drpc-nats 从不向调用方提供的 reply subject 发布，只向由 `sid` 派生的 subject 发布。
+2. **性能与 GC**
+   - 默认值（64 KiB / 4 MiB）与分配预算（PingPong 13/800 B、Stream 1200/21 MiB、DRPCUnary 32/3800 B）保持 ADR-018 的结论；`TestBenchmarkBudgets` 继续只断言 allocs 与 bytes、在 `-race` 下跳过，ns/op 只记录。
+   - `terminate` 释放 `rq`、`wbuf`、`wspare`，由新增的 `TestTerminateReleasesBuffers` 固定。
+   - 不池化帧/编解码缓冲：单帧上限 16 MiB，跨会话池化会引入保留与泄漏面；每会话 `wspare` 双缓冲已在稳态做到零分配（与 `connectnats-go` 的“编解码缓冲不池化”结论一致）。
+   - 发送端 `nats.WriteBufferSize` 调优（4 MiB 时默认分片流式约 2.07 → 2.43 GB/s）仍只作为部署侧可选调优记录在 [`benchmarks.md`](benchmarks.md)，不改变库默认。
+3. **鲁棒性**
+   - 扩展 `TestOptionValidation`：负值、上限边界（chunk 64 MiB、window 2^30+1、超时 `MaxInt64`）、心跳/空闲组合，确认非法选项在产生任何 NATS 流量前被拒绝。
+   - fuzz：`FuzzParseHandshakeReply` 增加 257 字节 `REFUSE` 种子，并断言被接受的 `REFUSE` 长度不超过 `maxRefuseBytes`。
+   - 新增 `security_internal_test.go`：`TestSessionIDRandom`（形状与唯一性）、`TestErrorHandlerPanicContainedOnOpen`/`OnSession`（回调 panic 被隔离后调度器与会话仍正常）、`TestRefusePublishFailureReported`、`TestCloseFINPublishFailureReported`、`TestTerminateReleasesBuffers`。
+   - 供应链与定时门禁：新增 `.github/dependabot.yml`（GitHub Actions 与 Go 模块每周更新）；新增 `.github/workflows/nightly.yml`（schedule、`workflow_dispatch` 与 `nightly.yml` 变更触发；校验 soak 时长 `0 < d ≤ 75m`，以 `-race` 运行 `TestSoak`，结束后 `pgrep -x nats-server` 检查泄漏）。本仓库测试全部在进程内启动 `nats-server`，没有外部 cluster/WAN 用例，因此 nightly 不设 cluster/WAN job，并在工作流注释中写明。
+
+**后果**：
+
+- 错误的错误回调不会击穿 NATS 调度 goroutine；恶意或错误的对端无法用超长 `REFUSE` 或超大超时选项放大资源。
+- 库仍不引入日志依赖、不导出 metrics API；panic 计数仅内部测试可见，日志记录、脱敏与限流仍是部署侧职责。
+- nightly 默认运行 10 分钟 `-race` soak，手动触发可到 75 分钟；更长的 soak 在长驻机器上手动执行。发布前仍需按 [`dev-environment.md`](dev-environment.md) §5.2 重跑长 soak 并更新实测表。
+- `SECURITY.md` 与 `docs/protocol.md` §9、`docs/deployment.md` 的已知边界保持一致，由文档一致性测试兜底链接与 ADR 引用。
+
+**已否决**：
+
+- 回调 panic 时让进程崩溃或把 panic 重新抛到 NATS goroutine：与回调边界隔离的目标相反。
+- 引入日志库或导出 metrics 计数器：违背当前零日志依赖的设计；需要时由部署侧在回调里自行计数与限流。
+- `sid` 随机源失败时 panic：`Dial` 已有 error 返回路径，panic 只会让可返回的错误变成进程崩溃。
+- 在 nightly 里照搬三节点 docker cluster 与 WAN 延迟代理 job：本仓库没有对应测试，空跑只会制造虚假覆盖；等有跨节点用例再补。
+- 池化帧/编解码缓冲：单帧最大 16 MiB，池化带来的保留与复杂度超过其收益。

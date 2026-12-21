@@ -136,9 +136,11 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 | `WithHeartbeatInterval(time.Duration)` | 20s | 双方 | 客户端每隔该间隔发送 `PING`；服务端不主动 ping |
 | `WithSessionIdleTimeout(time.Duration)` | 60s | 双方 | 超过该时长没有收到对端任何数据或控制帧即以 `ErrIdleTimeout` 失败；与心跳必须同时为 0 或同时为正且心跳严格更短 |
 | `WithQueueGroup(string)` | 服务名 | listener | open subject 上的 NATS queue group；同服务同组的多个 listener 分摊新会话 |
-| `WithErrorHandler(func(error))` | 无 | 双方 | 后台失败（协议错误、空闲超时、NATS 断开、慢消费者等）与坏 `OPEN` 的回调；在 NATS 回调 goroutine 中执行，不得阻塞 |
+| `WithErrorHandler(func(error))` | 无 | 双方 | 后台失败（协议错误、空闲超时、NATS 断开、慢消费者等）、坏 `OPEN` 与 `REFUSE`/`FIN` 发布失败的回调；在 NATS 回调 goroutine 中执行，不得阻塞；回调自身 panic 会被隔离在该回调边界（恢复并计数），不会拖垮 NATS goroutine |
 
 导出的错误：`ErrClosed`（同时包装 `net.ErrClosed`）、`ErrProtocol`、`ErrRefused`、`ErrIdleTimeout`、`ErrSlowConsumer`。`Dial` 在无人监听服务时返回包装 `nats.ErrNoResponders` 的错误，握手超时返回包装 `context.DeadlineExceeded` 的错误，被拒绝时返回包装 `ErrRefused` 并附带拒绝码与原因。常量 `DefaultPrefix`、`DefaultChunkSize`、`DefaultWindow`、`DefaultMaxSessions`、`DefaultAcceptBacklog`、`DefaultHandshakeTimeout`、`DefaultHeartbeatInterval`、`DefaultSessionIdleTimeout` 给出上表默认值。
+
+超时类选项（`WithHandshakeTimeout`、`WithHeartbeatInterval`、`WithSessionIdleTimeout`）必须为正且不超过约 292 年（`MaxInt64` 纳秒取整到毫秒）；所有选项都在 `Listen`/`Dial` 入口校验，非法值返回错误且不产生任何 NATS 流量。
 
 默认值来源：`DefaultChunkSize`（64 KiB）与 drpc 自身的分帧默认值一致（`drpcwire.SplitData` 在 `n == 0` 时按 64 KiB 分片）；`DefaultWindow`（4 MiB）与 `drpcwire.ReaderOptions.MaximumBufferSize` 的默认值一致（每个方向的接收窗口对应 drpc 缓冲一个完整包所需的上限）。其余参数在 drpc 中没有对应定义（`drpcmanager.Options.InactivityTimeout` 默认 0 且只约束等待调用开始，`drpcwire.NewWriter` 的 4 KiB 只是内部写缓冲），按本项目的建议值处理，核对记录见 ADR-014。
 
@@ -170,6 +172,8 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 - **单连接吞吐受 NATS 客户端与服务器单连接上限约束**；需要更高并发时开多个会话。
 - **慢消费者与断线是致命错误**，不会自动降级或重试。
 - **不内建健康检查探针、加权/最少连接调度或自动故障转移**：queue group 只做随机分摊；`StopAccepting` 提供由外部探针或编排系统驱动的摘流，已有会话不迁移，`Dial` 在被拒绝或无人监听时也不会自动改投其他服务。
+- **不内建日志、指标与限流**：`WithErrorHandler` 是唯一的后台错误出口，在 NATS 调度 goroutine 上调用且不得阻塞；回调 panic 会被隔离并计数，但持续坏帧会持续触发回调，日志采样与速率限制由部署侧完成。
+- **入站数据有硬上限**：`REFUSE` 超过 259 字节（3 字节头 + 256 字节原因）按协议错误处理；分片 ≤ 16 MiB、窗口与 credit 累计 ≤ 1 GiB；握手、心跳、空闲超时最大约 292 年，超出在 `Listen`/`Dial` 入口拒绝。漏洞报告渠道与已知边界见 [`SECURITY.md`](SECURITY.md)。
 
 ## 测试与门禁
 
@@ -206,9 +210,10 @@ go test -run '^$' -fuzz '^FuzzParseCredit$' -fuzztime 5s .
 - TCP 对照基准（`BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`）与 NATS 基准成对运行；优化前后对比、调参扫描与 caveat 见 [`docs/benchmarks.md`](docs/benchmarks.md)（ADR-016、ADR-018）。
 - `TestMain` 在所有测试结束后运行 `goleak`、NATS 服务端清理检查与 `internal/testgate` 资源门禁（goroutine、堆、描述符）。
 - `TestSoak`（`soak_test.go`）默认跑 3 秒短 soak：并发工作协程交替新建/关闭会话与复用 `drpcpool`，循环执行一元（含跨窗口大载荷）、元数据、三种流、`drpcerr` 错误与取消，同时摘流器反复 `StopAccepting`/`ResumeAccepting`；结束后按基线检查 goroutine 与堆增长。`DRPCNATS_SOAK_DURATION` 调整时长（`0` 跳过），`DRPCNATS_SOAK_WORKERS` 调整并发（默认 4，范围 1–32）。实测与发布前长时间 soak 记录见 [`docs/dev-environment.md`](docs/dev-environment.md)。
-- 文档结构检查 `TestDocumentationConsistency` 校验 ADR 编号连续唯一、文档相对链接可达、CHANGELOG 含 `[Unreleased]`。
-- CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：`build`（含 `GOARCH=386` vet）、`test`（文档检查、分配预算、`-race`）、`lint`（golangci-lint v2.15.0）、`vuln`（govulncheck，固定 Go 1.27.5）。
-- 本地环境、工具链与基准基线见 [`docs/dev-environment.md`](docs/dev-environment.md)。
+- 文档结构检查 `TestDocumentationConsistency` 校验 ADR 编号连续唯一、文档相对链接可达（含 `SECURITY.md`）、CHANGELOG 含 `[Unreleased]`。
+- `security_internal_test.go` 覆盖安全与鲁棒性回归：会话 ID 的形状与唯一性、`WithErrorHandler` 回调 panic 在 listener 与 session 路径上的隔离、`REFUSE`/`FIN` 发布失败上报、`terminate` 释放接收与发送缓冲；`TestOptionValidation` 覆盖负值、上限边界与心跳/空闲组合，fuzz 种子包含超长 `REFUSE`。
+- CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：`build`（含 `GOARCH=386` vet）、`test`（文档检查、分配预算、`-race`、`nats-server` 泄漏检查）、`lint`（golangci-lint v2.15.0）、`vuln`（govulncheck，固定 Go 1.27.5）。定时任务见 [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml)：每日与手动触发（默认 10 分钟，手动上限 75 分钟）的 `-race` `TestSoak`、时长校验与 `pgrep -x nats-server` 泄漏检查；`.github/dependabot.yml` 每周更新固定 SHA 的 Actions 与 Go 模块。
+- 本地环境、工具链与基准基线见 [`docs/dev-environment.md`](docs/dev-environment.md)；安全策略见 [`SECURITY.md`](SECURITY.md)。
 
 重新生成测试用 protobuf/drpc 代码（`internal/testpb`）：
 
@@ -219,6 +224,7 @@ protoc --go_out=paths=source_relative:. --go-drpc_out=paths=source_relative:. ec
 
 ## 文档
 
+- [`SECURITY.md`](SECURITY.md)：安全策略（支持范围、私密报告渠道、已知边界、供应链）。
 - [`docs/protocol.md`](docs/protocol.md)：线协议规范（subject、帧格式、握手、流控、生命周期、失败模型、限制）。
 - [`docs/deployment.md`](docs/deployment.md)：部署指南（同集群与私有云/混合云拓扑、leaf node、readiness 与摘流、NATS ACL、账号/租户隔离、TLS/认证、限额、故障处理）。
 - [`docs/benchmarks.md`](docs/benchmarks.md)：drpc-nats 与 loopback TCP 对照基准的方法、优化前后实测、分片/窗口调参扫描、裸 NATS 上限与 caveat。

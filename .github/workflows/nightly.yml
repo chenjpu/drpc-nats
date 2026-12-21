@@ -1,0 +1,109 @@
+name: nightly
+
+# Long-running gate for main. Every test starts its own in-process
+# nats-server, so there is no cluster or external deployment to bring up here;
+# the scheduled work is the soak test under the race detector, where a slow
+# goroutine, timer or allocation leak shows up over time. The short 3-second
+# TestSoak already runs in ci on every push.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  # Workflow edits are rare, so run the soak once when this file changes.
+  #
+  # The branch filter is required: GitHub does not evaluate path filters for
+  # tag pushes, so without it every release tag would start a full soak run.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nightly.yml'
+  workflow_dispatch:
+    inputs:
+      soak_duration:
+        description: 'Soak duration as a Go duration; the CI budget is 75m, longer runs are local'
+        required: false
+        default: '10m'
+
+permissions:
+  contents: read
+
+# One nightly at a time: a dispatch that starts while a scheduled run is still
+# soaking would duplicate hours of work. The newer run has the current inputs
+# and commit.
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # The job timeout is fixed, so the input has to fit inside it: at most 75
+      # minutes of soak, an 85-minute go test timeout that leaves room for
+      # startup and teardown, and the rest of the 90-minute job for checkout
+      # and the leak check. Without this, a dispatch of 2h would be killed by
+      # go test's timeout and look like a product failure instead of an
+      # oversized input. Zero is rejected too: it would skip the soak and let
+      # the nightly pass without running anything.
+      - name: Validate the soak duration
+        env:
+          SOAK_DURATION: ${{ inputs.soak_duration || '10m' }}
+        run: |
+          cat >"$RUNNER_TEMP/soak-duration.go" <<'EOF'
+          package main
+
+          import (
+              "fmt"
+              "os"
+              "time"
+          )
+
+          func main() {
+              d, err := time.ParseDuration(os.Args[1])
+              if err != nil {
+                  fmt.Fprintf(os.Stderr, "soak_duration %q is not a Go duration: %v\n", os.Args[1], err)
+                  os.Exit(1)
+              }
+              if d <= 0 {
+                  fmt.Fprintf(os.Stderr, "soak_duration %s must be positive; a zero soak would skip the run\n", d)
+                  os.Exit(1)
+              }
+              if d > 75*time.Minute {
+                  fmt.Fprintf(os.Stderr, "soak_duration %s exceeds the 75m CI budget; run longer soaks manually\n", d)
+                  os.Exit(1)
+              }
+          }
+          EOF
+          go run "$RUNNER_TEMP/soak-duration.go" "$SOAK_DURATION"
+
+      # In-process NATS, concurrent workers opening/closing sessions and reusing
+      # a drpcpool, all RPC shapes plus cancellation and StopAccepting/
+      # ResumeAccepting churn. Workers stop before the deadline, so any error is
+      # a regression; the test also fails if live heap or goroutine counts grow
+      # against the pre-run baseline. Race detection is affordable because the
+      # run is bounded by wall-clock time.
+      #
+      # A 24h pass is a manual run on a long-lived machine:
+      #   DRPCNATS_SOAK_DURATION=24h go test -race -run '^TestSoak$' -timeout=25h .
+      - name: Soak
+        run: go test -race -count=1 -run '^TestSoak$' -timeout=85m .
+        env:
+          DRPCNATS_SOAK_DURATION: ${{ inputs.soak_duration || '10m' }}
+
+      # A long run is where a leaked server, goroutine or descriptor shows up.
+      # TestMain already covers in-process servers, goroutines, heap and
+      # descriptors; this catches an external nats-server if a future test
+      # starts one, and still reports when the soak step failed.
+      - name: Check for leaked NATS servers
+        if: always()
+        run: |
+          if pgrep -x nats-server; then
+            echo "::error::a nats-server process survived the soak run"
+            exit 1
+          fi

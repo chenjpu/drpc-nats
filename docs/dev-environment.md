@@ -149,13 +149,14 @@ DRPCNATS_SOAK_DURATION=3m go test -race -run '^TestSoak$' -count=1 -v -timeout=2
 - 非 race 的 5 分钟运行用于发布前确认会话、订阅、定时器与连接池条目没有随运行时长的累积泄漏；`-race` 的 3 分钟运行用于确认同一负载在高并发摘流与取消下没有数据竞争。这两次长跑在 ADR-018 数据路径调优之前完成；ADR-018 改变了 credit 批量归还、写合并与接收队列，发布 v0.1.0 前需按 5.2 第 2 条重新执行长 soak 并更新本表（`go test ./...` 的默认 3 秒 `TestSoak` 已在每次全套测试中覆盖新数据路径）。
 - soak 使用进程内 loopback NATS，只验证正确性与资源回收，不代表目标拓扑下带 TLS/跨主机链路的容量或尾延迟。
 - `TestMain` 的 `goleak`、`natstest.CheckClean` 与 `testgate` 仍在 soak 之后兜底。
+- 定时 nightly（`.github/workflows/nightly.yml`）默认运行 10 分钟 `-race` `TestSoak`，手动 `workflow_dispatch` 可设 `soak_duration`（校验 `0 < d ≤ 75m`），结束后以 `pgrep -x nats-server` 检查泄漏；本仓库没有外部 cluster/WAN 用例，nightly 只跑 soak，不设 cluster/WAN job。供应链更新由 `.github/dependabot.yml` 每周为 GitHub Actions 与 Go 模块提 PR。
 
 ### 5.2 v0.1.0 发布清单（待确认后执行）
 
 1. 全套本地门禁通过：`gofmt -l .` 无输出、`go vet ./...`、`golangci-lint run ./...` 0 issues、`TestDocumentationConsistency`、`go test -count=1 ./...`、WSL `go test -race ./...`、`CGO_ENABLED=0 GOARCH=386 go vet .`、`TestBenchmarkBudgets` 与六个基准。
 2. 发布前长 soak 通过并更新 5.1 的实测记录（非 race 至少 10 分钟，`-race` 至少 3 分钟；如改动负载或阈值需追加 ADR）。
-3. 复核 `CHANGELOG.md`：把 `[Unreleased]` 定稿为 `## [v0.1.0] - YYYY-MM-DD`，同步比较链接；确认 `README.md` 的状态行不再写“尚未发布”；`docs_test.go` 的规则随格式同步调整（若需要）。
-4. 确认 `go.mod` 的 `go`/`toolchain`、依赖版本与 `LICENSE`、版权头一致；CI 的 `build`/`test`/`lint`/`vuln` 四个 job 在 `main` 上为绿。
+3. 复核 `CHANGELOG.md`：把 `[Unreleased]` 定稿为 `## [v0.1.0] - YYYY-MM-DD`，同步比较链接；确认 `README.md` 的状态行不再写“尚未发布”，`SECURITY.md` 的支持范围与发布状态一致；`docs_test.go` 的规则随格式同步调整（若需要）。
+4. 确认 `go.mod` 的 `go`/`toolchain`、依赖版本与 `LICENSE`、版权头一致；CI 的 `build`/`test`/`lint`/`vuln` 四个 job 在 `main` 上为绿，并至少手动触发一次 nightly（默认 10m `-race` soak）通过。
 5. 由维护者确认后打带注释的 `v0.1.0` tag 并推送，在 GitHub 创建 Release（说明从 CHANGELOG 摘取）。**打 tag 与发布不在本地门禁或脚本中自动执行。**
 
 ## 6. 常见坑

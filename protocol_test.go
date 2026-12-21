@@ -357,6 +357,7 @@ func TestClientHandshakeReplies(t *testing.T) {
 		{"accept zero chunk", encodeAccept(0), ErrProtocol, "chunk size 0"},
 		{"accept huge chunk", []byte{msgAccept, protocolVersion, 0xff, 0xff, 0xff, 0xff}, ErrProtocol, "out of range"},
 		{"truncated refuse", []byte{msgRefuse, protocolVersion}, ErrProtocol, "refuse frame has"},
+		{"oversized refuse", append(encodeRefuse(refuseInternal, strings.Repeat("x", 256)), 'x'), ErrProtocol, "refuse frame has 260 bytes"},
 		{"refuse bad version", []byte{msgRefuse, 99, byte(refuseBusy)}, ErrProtocol, "version"},
 		{"data frame as reply", newDataFrame(0, []byte("x")), ErrProtocol, "unexpected handshake reply"},
 	}

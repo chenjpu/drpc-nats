@@ -141,6 +141,16 @@ func TestAcceptRefuseCreditRoundTrip(t *testing.T) {
 	if len(long) != 3+256 {
 		t.Fatalf("long refusal length = %d, want %d", len(long), 3+256)
 	}
+	exact := encodeRefuse(refuseInternal, strings.Repeat("r", 256))
+	if len(exact) != maxRefuseBytes {
+		t.Fatalf("256-byte reason refusal length = %d, want %d", len(exact), maxRefuseBytes)
+	}
+	if code, reason, err := parseRefuse(exact); err != nil || code != refuseInternal || len(reason) != 256 {
+		t.Fatalf("parseRefuse(max) = %v, %d-byte reason, %v; want internal, 256, nil", code, len(reason), err)
+	}
+	if _, _, err := parseRefuse(append(exact, 'x')); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("parseRefuse(max+1) error = %v, want ErrProtocol", err)
+	}
 	if _, _, err := parseRefuse([]byte{msgRefuse, protocolVersion}); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("parseRefuse(short) error = %v, want ErrProtocol", err)
 	}
@@ -310,6 +320,7 @@ func FuzzParseHandshakeReply(f *testing.F) {
 	f.Add(encodeAccept(1024))
 	f.Add(encodeRefuse(refuseBusy, "busy"))
 	f.Add(encodeRefuse(refuseInternal, strings.Repeat("x", 300)))
+	f.Add(append(encodeRefuse(refuseInternal, strings.Repeat("x", 256)), 'x'))
 	f.Add([]byte{msgAccept})
 	f.Add([]byte{msgRefuse, protocolVersion})
 	f.Add([]byte{})
@@ -333,6 +344,9 @@ func FuzzParseHandshakeReply(f *testing.F) {
 			code, reason, err := parseRefuse(data)
 			if err != nil {
 				return
+			}
+			if len(data) > maxRefuseBytes {
+				t.Fatalf("accepted %d-byte REFUSE, limit is %d", len(data), maxRefuseBytes)
 			}
 			if len(data) < refuseMinSize || data[2] != byte(code) || string(data[3:]) != reason {
 				t.Fatal("parsed REFUSE does not match input")

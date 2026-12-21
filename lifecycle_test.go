@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -134,13 +135,20 @@ func TestOptionValidation(t *testing.T) {
 		{"prefix with empty token", defaultService, []drpcnats.Option{drpcnats.WithPrefix("a..b")}},
 		{"prefix with wildcard", defaultService, []drpcnats.Option{drpcnats.WithPrefix("a.>")}},
 		{"zero chunk", defaultService, []drpcnats.Option{drpcnats.WithChunkSize(0)}},
+		{"negative chunk", defaultService, []drpcnats.Option{drpcnats.WithChunkSize(-1)}},
 		{"huge chunk", defaultService, []drpcnats.Option{drpcnats.WithChunkSize(64 << 20)}},
 		{"zero window", defaultService, []drpcnats.Option{drpcnats.WithWindow(0)}},
+		{"negative window", defaultService, []drpcnats.Option{drpcnats.WithWindow(-1)}},
 		{"huge window", defaultService, []drpcnats.Option{drpcnats.WithWindow(1<<31 - 1)}},
+		{"window just above max", defaultService, []drpcnats.Option{drpcnats.WithWindow(1<<30 + 1)}},
 		{"zero max sessions", defaultService, []drpcnats.Option{drpcnats.WithMaxSessions(0)}},
 		{"zero backlog", defaultService, []drpcnats.Option{drpcnats.WithAcceptBacklog(0)}},
 		{"zero handshake timeout", defaultService, []drpcnats.Option{drpcnats.WithHandshakeTimeout(0)}},
+		{"negative handshake timeout", defaultService, []drpcnats.Option{drpcnats.WithHandshakeTimeout(-time.Second)}},
+		{"huge handshake timeout", defaultService, []drpcnats.Option{drpcnats.WithHandshakeTimeout(time.Duration(math.MaxInt64))}},
 		{"negative heartbeat", defaultService, []drpcnats.Option{drpcnats.WithHeartbeatInterval(-time.Second)}},
+		{"negative idle timeout", defaultService, []drpcnats.Option{drpcnats.WithHeartbeatInterval(time.Second), drpcnats.WithSessionIdleTimeout(-time.Second)}},
+		{"huge heartbeat and idle timeout", defaultService, []drpcnats.Option{drpcnats.WithHeartbeatInterval(time.Duration(math.MaxInt64 - 1)), drpcnats.WithSessionIdleTimeout(time.Duration(math.MaxInt64))}},
 		{"heartbeat without idle", defaultService, []drpcnats.Option{drpcnats.WithHeartbeatInterval(time.Second), drpcnats.WithSessionIdleTimeout(0)}},
 		{"heartbeat equals idle", defaultService, []drpcnats.Option{drpcnats.WithHeartbeatInterval(time.Second), drpcnats.WithSessionIdleTimeout(time.Second)}},
 		{"bad queue group", defaultService, []drpcnats.Option{drpcnats.WithQueueGroup("bad group")}},

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 )
 
 // Errors returned by the package. Errors returned from I/O on a session wrap
@@ -64,4 +65,26 @@ func publishError(err error) error {
 // refuseError builds the error Dial returns when the server refuses a session.
 func refuseError(code refuseCode, reason string) error {
 	return fmt.Errorf("%w (%s): %s", ErrRefused, code, reason)
+}
+
+// errorHandlerPanics counts panics recovered from WithErrorHandler callbacks.
+// It is unexported and read only by tests: the package keeps no metrics
+// surface, but the tests assert that the callback panicked and was contained.
+var errorHandlerPanics atomic.Uint64
+
+// reportError delivers err to a user error handler. Panics raised by the
+// handler are recovered at this boundary so a faulty callback cannot unwind
+// into a NATS dispatcher goroutine or a session timer and take down the
+// process. Only the callback is guarded; library panics outside it are not
+// swallowed.
+func reportError(fn func(error), err error) {
+	if fn == nil || err == nil {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			errorHandlerPanics.Add(1)
+		}
+	}()
+	fn(err)
 }

@@ -228,7 +228,7 @@ resume := func() {
 | `WithMaxSessions` | 1024 | 每个 listener 的并发会话上限（含建立中、待 `Accept` 与已 `Accept`）；超出回 `REFUSE busy` |
 | `WithAcceptBacklog` | 64 | 已建立但尚未被 `Accept` 取走的会话上限；超出回 `REFUSE busy` |
 | `WithHandshakeTimeout` | 5s | `Listen` 等待订阅生效、`Dial` 限制整个 `OPEN` 往返 |
-| `WithHeartbeatInterval` / `WithSessionIdleTimeout` | 20s / 60s | 客户端发 `PING`，双向空闲检测；两者必须同时为 0 或同时为正且心跳严格小于空闲超时 |
+| `WithHeartbeatInterval` / `WithSessionIdleTimeout` | 20s / 60s | 客户端发 `PING`，双向空闲检测；两者必须同时为 0 或同时为正且心跳严格小于空闲超时；握手、心跳与空闲超时最大约 292 年（`MaxInt64` 纳秒取整到毫秒） |
 | `WithChunkSize` | 64 KiB | 实际分片取配置值、对端提议与 NATS `MaxPayload-9` 的最小值 |
 | `WithWindow` | 4 MiB | 每个方向的接收窗口 |
 
@@ -243,7 +243,8 @@ resume := func() {
 
 ## 8. 可观测性与故障处理
 
-- 为两侧的 `nats.Conn` 配置 `nats.ErrorHandler`，记录 `nats.ErrPermissionViolation`、慢消费者、认证失败等异步错误；为 `drpcnats.WithErrorHandler` 配置非阻塞回调，记录会话级后台失败（`ErrProtocol`、`ErrIdleTimeout`、`ErrSlowConsumer`、`ErrClosed` 等）。两个回调都在 NATS 调度 goroutine 上执行，不得阻塞或做重活。
+- 为两侧的 `nats.Conn` 配置 `nats.ErrorHandler`，记录 `nats.ErrPermissionViolation`、慢消费者、认证失败等异步错误；为 `drpcnats.WithErrorHandler` 配置非阻塞回调，记录会话级后台失败（`ErrProtocol`、`ErrIdleTimeout`、`ErrSlowConsumer`、`ErrClosed` 等）。两个回调都在 NATS 调度 goroutine 上执行，不得阻塞或做重活。`WithErrorHandler` 回调自身 panic 会被隔离在回调边界（恢复并计数），不会拖垮 NATS goroutine；但库不内建日志或限流，持续坏帧会持续触发回调，日志采样与速率控制由部署侧完成。`REFUSE` 与 `Close` 时的 `FIN` 发布失败也经该回调报告。
+- 已知边界与漏洞报告渠道见根目录 [SECURITY.md](../SECURITY.md)：`sid` 不是认证凭据、没有调用方身份与内建加密、core NATS 为 at-most-once、取消会拆整条客户端连接、资源上界依赖 `WithMaxSessions`/`WithAcceptBacklog`/`WithWindow` 与 NATS 权限。
 - `Dial` 错误分类：包装 `nats.ErrNoResponders` 表示当前没有 listener 订阅 open subject（未部署、全部摘流、权限/前缀不匹配）；包装 `ErrRefused` 表示被拒绝（`busy` 为限额或摘流中，`closed` 为 listener 正在关闭，其他为协议/内部错误）；包装 `context.DeadlineExceeded` 多为握手超时（路由未收敛、权限不足或网络问题）。
 - **NATS 短暂断线与重连**：`nats.go` 会自动重连，但已有 drpc 会话不保证存活。断线期间丢失的帧在恢复后表现为序号缺口（`ErrProtocol`），无流量时可能表现为 `ErrIdleTimeout`；重连后应重新 `Dial` 建立新会话，不要复用旧 `drpc.Conn`。上层重试应只针对幂等或可安全重放的调用。
 - 被取消的进行中 RPC 会按 drpc 自身语义关闭整条客户端连接；这是 drpc 的行为，与传输无关，`drpcpool` 会自动丢弃并重建连接。

@@ -17,6 +17,7 @@ package drpcnats
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -43,6 +44,9 @@ const (
 
 	maxChunkSize  = 16 << 20
 	maxWindowSize = 1 << 30
+	// maxTimeout rejects absurdly large timeout options before they reach
+	// deadline arithmetic, where adding them to time.Now could overflow.
+	maxTimeout = time.Duration(math.MaxInt64) / time.Millisecond * time.Millisecond
 )
 
 // config is the resolved set of options for a listener or dialer.
@@ -149,7 +153,10 @@ func WithQueueGroup(queue string) Option {
 // WithErrorHandler registers a callback for background session failures and
 // malformed handshake messages that no caller is waiting on. It is called from
 // NATS client goroutines and from session watchers, so it must not block. Errors
-// returned by [Dial] and I/O errors on a [net.Conn] are not reported here.
+// returned by [Dial] and I/O errors on a [net.Conn] are not reported here. A
+// panic raised by fn is recovered at the callback boundary so a faulty handler
+// cannot unwind into a NATS goroutine; panics outside the callback are not
+// swallowed.
 func WithErrorHandler(fn func(error)) Option {
 	return func(c *config) { c.onError = fn }
 }
@@ -184,6 +191,9 @@ func (c config) validate() error {
 	if c.handshakeTimeout <= 0 {
 		return fmt.Errorf("drpcnats: handshake timeout %v must be positive", c.handshakeTimeout)
 	}
+	if c.handshakeTimeout > maxTimeout {
+		return fmt.Errorf("drpcnats: handshake timeout %v exceeds maximum %v", c.handshakeTimeout, maxTimeout)
+	}
 	if err := c.validateLiveness(); err != nil {
 		return err
 	}
@@ -201,6 +211,9 @@ func (c config) validate() error {
 func (c config) validateLiveness() error {
 	if c.heartbeat < 0 || c.idleTimeout < 0 {
 		return errors.New("drpcnats: heartbeat and idle timeout must not be negative")
+	}
+	if c.heartbeat > maxTimeout || c.idleTimeout > maxTimeout {
+		return fmt.Errorf("drpcnats: heartbeat and idle timeout must not exceed %v", maxTimeout)
 	}
 	if (c.heartbeat == 0) != (c.idleTimeout == 0) {
 		return errors.New("drpcnats: heartbeat and idle timeout must both be zero or both positive")

@@ -176,7 +176,8 @@ func testChangelog(t *testing.T) {
 }
 
 // docFiles returns the markdown documents whose links and ADR references are
-// checked.
+// checked. SECURITY.md is included because it is published from the repository
+// root and points at the protocol and deployment docs.
 func docFiles(t *testing.T) []string {
 	t.Helper()
 	docs, err := filepath.Glob(filepath.Join("docs", "*.md"))
@@ -184,8 +185,8 @@ func docFiles(t *testing.T) []string {
 		t.Fatalf("glob docs: %v", err)
 	}
 	sort.Strings(docs)
-	files := make([]string, 0, 2+len(docs))
-	files = append(files, "README.md", "CHANGELOG.md")
+	files := make([]string, 0, 3+len(docs))
+	files = append(files, "README.md", "CHANGELOG.md", "SECURITY.md")
 	for _, f := range docs {
 		files = append(files, filepath.ToSlash(f))
 	}

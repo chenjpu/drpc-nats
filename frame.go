@@ -171,6 +171,9 @@ func parseRefuse(data []byte) (refuseCode, string, error) {
 	if len(data) < refuseMinSize {
 		return 0, "", protocolErrorf("refuse frame has %d bytes, want at least %d", len(data), refuseMinSize)
 	}
+	if len(data) > maxRefuseBytes {
+		return 0, "", protocolErrorf("refuse frame has %d bytes, want at most %d", len(data), maxRefuseBytes)
+	}
 	if data[0] != msgRefuse {
 		return 0, "", protocolErrorf("unexpected frame type 0x%02x, want refuse", data[0])
 	}

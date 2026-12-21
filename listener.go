@@ -288,14 +288,14 @@ func (l *listener) decodeOpenRequest(msg *nats.Msg) (openFrame, sessionSubjects,
 // refuse tells a client its OPEN was rejected. The refusal is best effort: the
 // client may already have timed out or gone away.
 func (l *listener) refuse(replySubject string, code refuseCode, reason string) {
-	_ = l.nc.Publish(replySubject, encodeRefuse(code, reason))
+	if err := l.nc.Publish(replySubject, encodeRefuse(code, reason)); err != nil {
+		l.report(publishError(err))
+	}
 }
 
 // report passes a background error to the configured handler.
 func (l *listener) report(err error) {
-	if l.cfg.onError != nil && err != nil {
-		l.cfg.onError(err)
-	}
+	reportError(l.cfg.onError, err)
 }
 
 // remove unregisters a terminated session. It is the session's onClose hook,

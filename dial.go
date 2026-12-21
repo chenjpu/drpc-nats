@@ -40,9 +40,9 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 		return nil, err
 	}
 
-	var sidBytes [sidSize]byte
-	if _, err := rand.Read(sidBytes[:]); err != nil {
-		return nil, fmt.Errorf("drpcnats: generate session identifier: %w", err)
+	sidBytes, err := newSessionID()
+	if err != nil {
+		return nil, err
 	}
 	sid := hex.EncodeToString(sidBytes[:])
 	subj := deriveSubjects(cfg.prefix, service, sid)
@@ -74,6 +74,18 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 		return nil, err
 	}
 	return s.finishHandshake(reply, chunk, cfg.window)
+}
+
+// newSessionID returns a fresh 128-bit session identifier from the system
+// CSPRNG. Go's crypto/rand.Read is documented never to fail, but a failure is
+// still surfaced as an error instead of a panic: Dial then returns before
+// publishing anything on NATS.
+func newSessionID() ([sidSize]byte, error) {
+	var sid [sidSize]byte
+	if _, err := rand.Read(sid[:]); err != nil {
+		return sid, fmt.Errorf("drpcnats: generate session identifier: %w", err)
+	}
+	return sid, nil
 }
 
 // dialConfig validates Dial's inputs and clamps the configured chunk size to

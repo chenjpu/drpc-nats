@@ -24,10 +24,13 @@
 - **可运行 echo 示例（ADR-017）**：新增 `examples/echo`（自带 `echopb/echo.proto` 及生成代码、Echo 服务实现与测试），支持 `demo`/`server`/`client` 三种模式与 `-url`/`-service` 参数；默认 `go run ./examples/echo` 在进程内启动随机端口 `nats-server`，依次演示一元、元数据、`drpcerr` 错误码、三种流、`drpcpool` 并发和 `StopAccepting`/`ResumeAccepting` 摘流/恢复；说明见 [`examples/echo/README.md`](examples/echo/README.md)。
 - **Soak 与发布前检查（ADR-017）**：新增 `soak_test.go` 的 `TestSoak`。默认 3 秒短 soak 随 `go test ./...` 运行；`DRPCNATS_SOAK_DURATION`（`0` 跳过，如 `10m`）与 `DRPCNATS_SOAK_WORKERS`（默认 4，范围 1–32）控制时长与并发。负载交替使用新建/关闭会话与 `drpcpool`，循环执行一元（含跨窗口大载荷）、元数据、三种流、`drpcerr` 错误与取消，并持续摘流/恢复；结束后按基线检查 goroutine 与堆增长，并确认每类操作都被执行。linux/amd64 实测（非 race 5 分钟、`-race` 3 分钟）与 v0.1.0 发布清单位于 [`docs/dev-environment.md`](docs/dev-environment.md)。
 - **调参扫描基准（ADR-018）**：新增 `bench_tuning_test.go`，由 `DRPCNATS_BENCH_SWEEP=1` 门控：`BenchmarkTuningStream`/`BenchmarkTuningPingPong`/`BenchmarkTuningUnary` 扫描 `WithChunkSize` 与 `WithWindow` 组合，`BenchmarkTuningRawNATS` 测量纯 core NATS 的 8 MiB 吞吐上限。新增写合并与批量 credit 测试 `coalesce_test.go`/`coalesce_internal_test.go`。
+- **安全策略与供应链门禁（ADR-019）**：新增根 `SECURITY.md`（支持范围、GitHub Security Advisories 与 `[drpc-nats security]` 邮件前缀私密渠道、3 个工作日确认、已知边界、供应链）；新增 `.github/dependabot.yml`（GitHub Actions 与 Go 模块每周更新）与 `.github/workflows/nightly.yml`（每日与手动触发 `-race` `TestSoak`，默认 10 分钟、上限 75 分钟并校验时长，结束后 `pgrep -x nats-server` 泄漏检查）；`TestDocumentationConsistency` 将 `SECURITY.md` 纳入链接与 ADR 引用检查。
+- **安全与鲁棒性回归测试（ADR-019）**：新增 `security_internal_test.go`，覆盖会话 ID 的形状与唯一性、`WithErrorHandler` 回调 panic 在 listener 与 session 路径上的隔离、`REFUSE`/`FIN` 发布失败上报、`terminate` 释放接收与发送缓冲；`TestOptionValidation` 覆盖负值、上限边界与心跳/空闲组合；`FuzzParseHandshakeReply` 增加 257 字节超长 `REFUSE` 种子。
 
 ### 变更
 
 - **数据路径调优（ADR-018）**：`CREDIT` 改为累计到 `max(window/4, 1)` 字节批量归还（不再读空缓冲就发控制帧）；`Write` 对小于 1 KiB 的单次写入保持同步发布，对大写入或已有挂起字节做写合并，填满分片、100 µs 定时器、`Read` 阻塞前或 `Close` 时刷出（`Close` 保证挂起字节先于 `FIN`）；接收队列直接持有 NATS 投递负载切片，消除二次复制；等待改用 `sync.Cond`，`established` 改用原子标志。线协议、公开 API 与默认参数（64 KiB / 4 MiB）不变。**语义提示**：`Write` 返回时接受的字节可能仍在挂起缓冲中，异步刷新的发布失败经 `WithErrorHandler` 与后续 `Read`/`Write` 报告。linux/amd64 固定 4 核同机 A/B：一元 RPC 约 79 → 47 µs（TCP 的 2.5 → 1.6 倍）、分配 47 → 30 次；流式 8 MiB 吞吐约 2.07 → 2.01 GB/s 持平、分配 1,935 → 925 次/op（裸 NATS 上限约 1.3–2.2 GB/s，256 KiB 分片可达约 2.3–2.4 GB/s）；PingPong 约 46 → 62 µs、分配 24 → 12 次（批量归还 credit 的权衡）。分配预算收紧为 PingPong 13/800、Stream 1200/21 MiB、DRPCUnary 32/3800；实测与扫描见 [`docs/benchmarks.md`](docs/benchmarks.md)。
+- **非功能需求对齐（ADR-019）**：`WithErrorHandler` 回调自身 panic 在回调边界被恢复并计数，不再可能击穿 NATS 调度 goroutine（库自身的 panic 不吞）；入站 `REFUSE` 超过 259 字节（3 字节头 + 256 字节原因）按 `ErrProtocol` 拒绝；`REFUSE` 与 `Close` 时 `FIN` 的发布失败经 `WithErrorHandler` 报告（`Close` 仍返回 `nil`）；握手、心跳与空闲超时上限约 292 年（`MaxInt64` 纳秒取整到毫秒），超出在 `Listen`/`Dial` 入口拒绝；会话 ID 生成抽为 `newSessionID()`，随机源失败时 `Dial` 返回错误且不发布任何 NATS 消息，不 panic。线协议、公开 API 与默认参数不变。
 
 ### 已知限制
 
@@ -35,3 +38,4 @@
 - 不与 TCP drpc 或其他传输互通；NATS 只是字节管道，不支持 per-RPC subject 路由、ACL 或按方法负载均衡。
 - 取消进行中的 drpc 调用会按 drpc 自身语义关闭整个客户端连接，重试与并发应通过 `drpcpool` 取得新会话。
 - 不内建加密或对端认证；隔离依赖 NATS 的 TLS、账号与 subject 权限。
+- 不内建日志、指标与限流：`WithErrorHandler` 在 NATS 调度 goroutine 调用，不得阻塞；持续坏帧的日志采样与速率控制由部署侧负责。已知边界与漏洞报告渠道见 [`SECURITY.md`](SECURITY.md)。
