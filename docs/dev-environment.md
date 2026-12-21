@@ -80,7 +80,7 @@ wsl bash -c 'cd /mnt/e/Opensource/rpc-labs/drpc-nats && export CGO_ENABLED=1 GOM
 
 `TestBenchmarkBudgets` 在 `-race` 下自动跳过：race 运行时会向同一套分配计数里分配，数值不具可比性。
 
-## 3. 基准与分配预算
+## 3. 基准、调参扫描与分配预算
 
 ```powershell
 # 记录性能（Windows 或 Linux 均可）
@@ -88,19 +88,23 @@ go test -run '^$' -bench . -benchtime 1s -benchmem .
 
 # 分配预算门禁（只在 linux/amd64 生效；Windows 上会 skip）
 go test -run '^TestBenchmarkBudgets$' -count=1 -v .
+
+# 分片/窗口调参扫描与裸 NATS 上限（DRPCNATS_BENCH_SWEEP 门控；WSL 下建议 taskset 固定核）
+DRPCNATS_BENCH_SWEEP=1 go test -run '^$' -bench '^BenchmarkTuning' -benchtime 2s -benchmem .
 ```
 
-- 六个基准：NATS 路径的 `BenchmarkPingPong`（默认选项 8 字节往返）、`BenchmarkStream`（8 MiB 单向流，默认 chunk/window）、`BenchmarkDRPCUnary`（完整 drpc 一元 RPC，64 字节负载，经进程内 NATS）；以及一一对应的 loopback TCP 对照 `BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`。方法、实测数字与 caveat 见 [benchmarks.md](benchmarks.md)。
+- 六个基准：NATS 路径的 `BenchmarkPingPong`（默认选项 8 字节往返）、`BenchmarkStream`（8 MiB 单向流，默认 chunk/window）、`BenchmarkDRPCUnary`（完整 drpc 一元 RPC，64 字节负载，经进程内 NATS）；以及一一对应的 loopback TCP 对照 `BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`。方法、优化前后 A/B、调参扫描、裸 NATS 上限与 caveat 见 [benchmarks.md](benchmarks.md) 与 ADR-018。
+- 调参扫描由 `bench_tuning_test.go` 提供（`BenchmarkTuningStream`/`BenchmarkTuningPingPong`/`BenchmarkTuningUnary`/`BenchmarkTuningRawNATS`），只有设置 `DRPCNATS_BENCH_SWEEP=1` 才运行，普通 `go test -bench .` 不受影响。数据路径优化后（ADR-018）默认分片/窗口仍为 64 KiB / 4 MiB；批量流式场景可在两端同时设置 `WithChunkSize(256 KiB)`。
 - `TestBenchmarkBudgets` 在非 `-race` 且 `linux/amd64` 时断言 `allocs/op` 与 `B/op` 上限，并打印 `ns/op`；其他平台跳过。**时间只记录不设闸**：共享 runner 的 `ns/op` 波动太大，而分配次数跨机器确定。CI 在 `-race` 全套之前先跑一次预算测试。
-- 当前预算（`bench_budget_test.go`，linux/amd64）：
+- 当前预算（`bench_budget_test.go`，linux/amd64，ADR-018 收紧后）：
 
 | 基准 | allocs/op 上限 | B/op 上限 | linux/amd64 实测参考 |
 |---|---|---|---|
-| `BenchmarkPingPong` | 26 | 2000 | 24 / 约 1.8 KB |
-| `BenchmarkStream` | 2600 | 28 MiB | 2389 / 约 26.5 MB |
-| `BenchmarkDRPCUnary` | 50 | 5500 | 47 / 约 5.1 KB |
+| `BenchmarkPingPong` | 13 | 800 | 12 / 721 B |
+| `BenchmarkStream` | 1200 | 21 MiB | 925 / 约 19.7 MB（`testing.Benchmark` 单次约 1021–1031 / 19.9 MB） |
+| `BenchmarkDRPCUnary` | 32 | 3800 | 30 / 3385 B |
 
-- 本机 Windows（i7-13700F，go1.27.5）实测参考，不参与断言：`BenchmarkPingPong` 约 24 allocs/op、1844 B/op、65 µs/op；`BenchmarkStream` 约 3725 allocs/op、22.3 MB/op、778 MB/s；`BenchmarkDRPCUnary` 约 49 allocs/op、5318 B/op、161 µs/op。TCP 对照同机单次运行约：`BenchmarkTCPPingPong` 13 µs、`BenchmarkTCPStream` 3.1 GB/s、`BenchmarkTCPDRPCUnary` 87 µs / 10 allocs / 1902 B。单次运行的时间受机器负载影响较大（Windows 上 `BenchmarkPingPong` 曾在 65–120 µs 间波动），只作数量级参考；分配计数更稳定。
+- 本机 Windows（i7-13700F，go1.27.5，单次 `-benchtime=1s -benchmem`）实测参考，不参与断言：`BenchmarkPingPong` 122 µs / 12 allocs / 725 B；`BenchmarkStream` 468 MB/s / 1120 allocs / 20.3 MB；`BenchmarkDRPCUnary` 134 µs / 30 allocs / 3404 B。TCP 对照同机单次约：`BenchmarkTCPPingPong` 13.6 µs、`BenchmarkTCPStream` 3.1 GB/s、`BenchmarkTCPDRPCUnary` 85 µs / 10 allocs / 1901 B。Windows 上调度、时间与分配计数都比 linux 更受运行时影响（Stream 的 allocs 比 linux 多约 100），只作数量级参考；跨平台比较请以 WSL/linux 固定核运行结果为准。
 - 预算是有意留出余量的 ratchet：只有当热点路径多出一次分配或明显增长时才会失败。优化后应下调预算记录值，而不是只让它更松。
 
 ## 4. 重新生成测试桩
@@ -135,14 +139,14 @@ DRPCNATS_SOAK_DURATION=3m go test -race -run '^TestSoak$' -count=1 -v -timeout=2
 - 拨号重试只针对 `nats.ErrNoResponders`、`ErrRefused` 与握手超时（`context.DeadlineExceeded`），每次退避 5ms；其他错误立即让 soak 失败并报告首个错误。
 - 日志里的 `soak checkpoint` 行给出运行中的堆、goroutine 与累计操作计数；`soak done` 行给出相对基线的堆增长、goroutine 变化与最终计数。`dial_retries` 随摘流窗口产生，属于预期现象。
 
-### 5.1 实测记录（2026-12-21，WSL2 linux/amd64，24 逻辑 CPU，Go 1.27.5）
+### 5.1 实测记录（2026-12-21，WSL2 linux/amd64，24 逻辑 CPU，Go 1.27.5；提交 `4eda1d9`，ADR-018 数据路径调优前）
 
 | 运行 | 时长 | 会话 | 一元 | 元数据 | 应用错误 | 客户端流 | 服务端流 | 双向流 | 取消 | 摘流/恢复 | 拨号重试 | 堆增长 | goroutine |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 非 race | 5m | 98,230 | 58,936 | 19,648 | 19,644 | 19,648 | 19,646 | 19,644 | 19,644 | 2,967 / 2,967 | 61,462 | +1,224 KiB | 24 → 19 |
 | `-race` | 3m | 33,845 | 20,304 | 6,772 | 6,768 | 6,772 | 6,772 | 6,768 | 6,764 | 1,778 / 1,777 | 32,606 | +865 KiB | 24 → 19 |
 
-- 非 race 的 5 分钟运行用于发布前确认会话、订阅、定时器与连接池条目没有随运行时长的累积泄漏；`-race` 的 3 分钟运行用于确认同一负载在高并发摘流与取消下没有数据竞争。
+- 非 race 的 5 分钟运行用于发布前确认会话、订阅、定时器与连接池条目没有随运行时长的累积泄漏；`-race` 的 3 分钟运行用于确认同一负载在高并发摘流与取消下没有数据竞争。这两次长跑在 ADR-018 数据路径调优之前完成；ADR-018 改变了 credit 批量归还、写合并与接收队列，发布 v0.1.0 前需按 5.2 第 2 条重新执行长 soak 并更新本表（`go test ./...` 的默认 3 秒 `TestSoak` 已在每次全套测试中覆盖新数据路径）。
 - soak 使用进程内 loopback NATS，只验证正确性与资源回收，不代表目标拓扑下带 TLS/跨主机链路的容量或尾延迟。
 - `TestMain` 的 `goleak`、`natstest.CheckClean` 与 `testgate` 仍在 soak 之后兜底。
 

@@ -200,7 +200,7 @@ func (s *session) acceptHandshake(reply []byte, proposedChunk, window int) (net.
 		return nil, err
 	}
 	s.chunk = accepted
-	s.established = true
+	s.established.Store(true)
 	s.startTimersLocked()
 	close(s.handshakeDone)
 	s.notifyLocked()

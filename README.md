@@ -142,6 +142,8 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 
 默认值来源：`DefaultChunkSize`（64 KiB）与 drpc 自身的分帧默认值一致（`drpcwire.SplitData` 在 `n == 0` 时按 64 KiB 分片）；`DefaultWindow`（4 MiB）与 `drpcwire.ReaderOptions.MaximumBufferSize` 的默认值一致（每个方向的接收窗口对应 drpc 缓冲一个完整包所需的上限）。其余参数在 drpc 中没有对应定义（`drpcmanager.Options.InactivityTimeout` 默认 0 且只约束等待调用开始，`drpcwire.NewWriter` 的 4 KiB 只是内部写缓冲），按本项目的建议值处理，核对记录见 ADR-014。
 
+性能调优（ADR-018）：默认分片/窗口在优化后保持不变；分片/窗口扫描显示延迟对小分片/大窗口不敏感，而 8 MiB 单向流在 256 KiB 分片下从默认 64 KiB 的约 2.0 GB/s 提到约 2.3–2.4 GB/s（分配约 925 → 360 allocs/op），窗口超过 4 MiB 没有可测收益。**批量流式传输**（大消息、大文件）建议两端同时设置 `WithChunkSize(256 KiB)`；调参方法与实测见 [`docs/benchmarks.md`](docs/benchmarks.md)。一元 RPC 已优化到约 47 µs（同机 loopback TCP 的约 1.6 倍），流式吞吐仍受 NATS 管道自身约 2–2.4 GB/s 的天花板限制，需要更高吞吐请并行多个会话（`drpcpool`）。
+
 ## 部署
 
 - 同集群、私有云/混合云的两种接法（出站 NATS 连接或私有云内 leaf node）、readiness + `StopAccepting`/`ResumeAccepting` 编排示例、TLS/认证、限额与故障处理见 [`docs/deployment.md`](docs/deployment.md)。
@@ -151,8 +153,9 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 ## 语义与保证
 
 - **有序、单方向不重不漏**：每个数据 subject 上的帧带从 0 开始、逐帧加 1 的序号（`FIN` 也占一个序号）。出现缺口、重复、乱序、`FIN` 之后的任何帧或畸形帧，接收方立即以 `ErrProtocol` 终止会话，效果等同 TCP reset。core NATS 不重传，因此序号缺口不可能被悄悄容忍。
-- **基于 credit 的字节级流控**：发送方的初始 credit 为 0，只由接收方的 `CREDIT` 帧增长；接收方保证未读缓冲不超过自己宣告的窗口，应用 `Read` 消费数据后按阈值归还 credit。`CREDIT` 使发送方 credit 超过 1 GiB，或对端发送超过窗口的数据，都是协议错误。
-- **半关闭与排空**：本地 `Close` 会先等待已进入 `Write` 的分片按序发出，再发送 `FIN`，随后释放订阅与定时器；收到对端 `FIN` 后已缓冲的数据仍可读完，之后 `Read` 返回 `io.EOF`，再 `Write` 返回 `ErrClosed`。
+- **基于 credit 的字节级流控**：发送方的初始 credit 为 0，只由接收方的 `CREDIT` 帧增长；接收方保证未读缓冲不超过自己宣告的窗口，应用 `Read` 消费数据后按 `max(W/4, 1)` 字节批量归还 credit（低于阈值的小读取不逐次发控制帧；`credit + consumed + 未读缓冲 = W` 的不变量保证发送方不会因此停顿）。`CREDIT` 使发送方 credit 超过 1 GiB，或对端发送超过窗口的数据，都是协议错误。
+- **写合并与零拷贝接收**：`Write` 把字节追加进会话复用的待发布缓冲，填满协商分片（`chunk_eff`）即发布为一条 DATA 帧；小于 1 KiB 的单独写入同步发布以保持请求/响应延迟，较大写入（或缓冲已有数据时）会与后续写入合并，由填满分片、`Read` 阻塞前刷新、100 µs 定时器或 `Close` 兜底发布。因此 `Write` 返回时数据可能仍在待发布缓冲中，异步刷新发现的发布失败经 `WithErrorHandler` 与后续 `Read`/`Write` 报告。接收端直接按到达顺序持有 NATS 消息负载切片，`Read` 时拷出、读完即释放，不再把负载二次复制进会话缓冲。
+- **半关闭与排空**：本地 `Close` 会先发布仍在待发布缓冲中的字节并等待已进入 `Write` 的分片按序发出，再发送 `FIN`，随后释放订阅与定时器；收到对端 `FIN` 后已缓冲的数据仍可读完，之后 `Read` 返回 `io.EOF`，再 `Write` 返回 `ErrClosed`。
 - **失败即整条会话**：首个失败生效（本地已正常关闭除外），阻塞中的 `Read`/`Write` 被唤醒并返回该错误，随后以同样错误经由 `WithErrorHandler` 报告一次。NATS 连接关闭/排空、订阅关闭映射为 `ErrClosed`，NATS 判定订阅为慢消费者（开始丢消息）映射为 `ErrSlowConsumer`。
 - **服务端会话粘性**：一个会话从建立到结束只属于接收 `OPEN` 的那个 listener。多个 listener 使用相同服务名与 queue group 时，NATS 会把不同的 `OPEN` 随机分摊给它们；这是无状态的分摊，不是同一会话的迁移，也不提供最少连接或加权策略。`StopAccepting` 只把 listener 移出 queue group，不影响已有会话。
 - **并发模型**：drpc 每个 `drpc.Conn` 同时只跑一个调用或流；并发 RPC 用 `drpcpool`，每次 `Dial` 建立一个独立会话，彼此互不阻塞。
@@ -181,6 +184,9 @@ golangci-lint run ./...
 go test -run '^$' -bench . -benchtime 1s -benchmem .
 go test -run '^TestBenchmarkBudgets$' -count=1 -v .
 
+# 分片/窗口调参扫描（DRPCNATS_BENCH_SWEEP 门控，普通 -bench . 不包含）
+DRPCNATS_BENCH_SWEEP=1 go test -run '^$' -bench '^BenchmarkTuning' -benchtime 2s -benchmem .
+
 # 示例测试（demo 与 server/client 模式；在进程内 NATS 上运行）
 go test -count=1 ./examples/...
 
@@ -197,7 +203,7 @@ go test -run '^$' -fuzz '^FuzzParseCredit$' -fuzztime 5s .
 ```
 
 - 测试在进程内启动真实 `nats-server`（`internal/natstest`），不依赖外部服务；除传输/摘流/端到端外，还覆盖 hub+leaf 的 leaf node 拓扑（`leaf_test.go`）与最小权限/越权拒绝/租户前缀隔离（`acl_test.go`）。
-- TCP 对照基准（`BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`）与 NATS 基准成对运行，数字与 caveat 见 [`docs/benchmarks.md`](docs/benchmarks.md)。
+- TCP 对照基准（`BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`）与 NATS 基准成对运行；优化前后对比、调参扫描与 caveat 见 [`docs/benchmarks.md`](docs/benchmarks.md)（ADR-016、ADR-018）。
 - `TestMain` 在所有测试结束后运行 `goleak`、NATS 服务端清理检查与 `internal/testgate` 资源门禁（goroutine、堆、描述符）。
 - `TestSoak`（`soak_test.go`）默认跑 3 秒短 soak：并发工作协程交替新建/关闭会话与复用 `drpcpool`，循环执行一元（含跨窗口大载荷）、元数据、三种流、`drpcerr` 错误与取消，同时摘流器反复 `StopAccepting`/`ResumeAccepting`；结束后按基线检查 goroutine 与堆增长。`DRPCNATS_SOAK_DURATION` 调整时长（`0` 跳过），`DRPCNATS_SOAK_WORKERS` 调整并发（默认 4，范围 1–32）。实测与发布前长时间 soak 记录见 [`docs/dev-environment.md`](docs/dev-environment.md)。
 - 文档结构检查 `TestDocumentationConsistency` 校验 ADR 编号连续唯一、文档相对链接可达、CHANGELOG 含 `[Unreleased]`。
@@ -215,7 +221,7 @@ protoc --go_out=paths=source_relative:. --go-drpc_out=paths=source_relative:. ec
 
 - [`docs/protocol.md`](docs/protocol.md)：线协议规范（subject、帧格式、握手、流控、生命周期、失败模型、限制）。
 - [`docs/deployment.md`](docs/deployment.md)：部署指南（同集群与私有云/混合云拓扑、leaf node、readiness 与摘流、NATS ACL、账号/租户隔离、TLS/认证、限额、故障处理）。
-- [`docs/benchmarks.md`](docs/benchmarks.md)：drpc-nats 与 loopback TCP 对照基准的方法、实测参考与 caveat。
+- [`docs/benchmarks.md`](docs/benchmarks.md)：drpc-nats 与 loopback TCP 对照基准的方法、优化前后实测、分片/窗口调参扫描、裸 NATS 上限与 caveat。
 - [`docs/decisions.md`](docs/decisions.md)：架构决策记录（ADR-001 起，只追加）。
 - [`docs/dev-environment.md`](docs/dev-environment.md)：本地工具链、提交前门禁、基准基线、soak 与发布前检查。
 - [`examples/echo/README.md`](examples/echo/README.md)：可直接 `go run` 的完整示例（demo 与分进程模式、参数说明）。

@@ -126,6 +126,7 @@ listener 对每条投递到 open subject 的消息按顺序检查：
 | 9 | n | payload | DATA：`1 <= n <= chunk_eff`；FIN：`n == 0` |
 
 - DATA 帧负载 MUST 非空（空负载是协议错误）。FIN 帧 MUST 不带负载。
+- DATA 帧的负载是字节流的一段，帧边界与上层 `Write` 调用边界无关：发送方可以把多次 `Write` 的字节合并进同一帧，也可以把一次 `Write` 拆到多帧；接收方按字节流顺序还原，不依赖帧与调用的对应关系。
 - 发送方每发出一个 DATA 帧，消耗等于负载字节数的 credit（见第 5 节）。FIN 不消耗 credit，也不等待 credit。
 - FIN 之后发送方 MUST NOT 再发送任何数据帧。
 - 发送方 MUST 按序号递增顺序发布帧，并依赖同一条 NATS 连接上同一 subject 的发布顺序由 NATS 保持。
@@ -155,22 +156,31 @@ core NATS 不重传，因此出现序号缺口时流已不可信，接收方 MUS
 
 ### 5.2 发送
 
-`Write(p)` 循环直到 `p` 全部交付给 NATS 发布或出错：
+`Write(p)` 循环直到 `p` 全部被会话接收（已发布，或已进入待发布缓冲）或出错：
 
-1. 若 `credit == 0`，阻塞等待 credit 增长、deadline 到期（`os.ErrDeadlineExceeded`）或会话失败/关闭。
-2. 否则取 `n = min(len(p), chunk_eff, credit)`，分配当前 `sseq` 并加 1，`credit -= n`，发布携带 `p[:n]` 的 DATA 帧。
-3. 因为有 credit 才发送且 `credit <= 1 GiB`，发送窗口天然受限；接收方因此从不会收到超过 `W` 的未读数据。
+1. 若 `credit == 0`：若还有待发布字节则先尝试发布，否则阻塞等待 credit 增长、deadline 到期（`os.ErrDeadlineExceeded`）或会话失败/关闭。
+2. 否则取 `n = min(len(p), chunk_eff - 待发布字节, credit)`，把 `p[:n]` 追加到待发布缓冲并等量扣减 `credit`。
+3. 当待发布缓冲达到 `chunk_eff` 时立即发布为一个 DATA 帧（`sseq` 递增）；否则：
+   - 若本次 `Write` 剩余数据长度小于 1 KiB 且缓冲原本为空（典型的小请求/响应），立即发布，不引入额外延迟；
+   - 其他情况（本次 `Write` ≥ 1 KiB，或缓冲已有数据）留在待发布缓冲中等待后续 `Write` 填满或下列刷新触发之一：
+     - 待发布缓冲在 credit 耗尽前被填满；
+     - 应用在本会话上调用 `Read` 且即将阻塞（因此请求/响应模式无需等待定时器）；
+     - 100 µs 的刷新定时器到期（应用写完大块后不再调用 `Read` 时兜底）；
+     - 本地 `Close`（先发布待发布字节，再发送 `FIN`）。
+4. 因为有 credit 才发送且 `credit <= 1 GiB`，发送窗口天然受限；接收方因此从不会收到超过 `W` 的未读数据。
 
-NATS 发布失败会以包装后的 NATS 错误使会话失败。同一方向的并发 `Write` 由会话串行化，一条 DATA 帧不会与另一帧交错。
+写合并只改变 DATA 帧的切分时机，不改变线格式：每帧负载仍是 `1..chunk_eff` 字节的不透明字节流，序号与 credit 规则不变。待发布缓冲在会话内复用（双缓冲），稳态流式发送不产生每帧分配。
+
+NATS 发布失败会以包装后的 NATS 错误使会话失败。同步发布的帧在 `Write` 中返回错误；异步刷新（定时器、`Read` 前刷新或 `Close`）发现的发布失败通过会话失败状态与 `WithErrorHandler` 报告，后续 `Read`/`Write` 返回该错误。同一方向的并发 `Write` 由会话锁串行化，一条 DATA 帧不会与另一帧交错。
 
 ### 5.3 接收与归还 credit
 
 - 接收方保证 `len(未读缓冲) <= W`；违反即 `ErrProtocol`（见 4）。
-- 应用 `Read` 从缓冲取走 `n` 字节后累计 `consumed += n`。当出现以下任一情况时，接收方在 `ctrl` 的对应方向发布 `CREDIT(consumed)` 并清零 `consumed`：
-  - 未读缓冲被清空（即使 `consumed` 小于阈值，也立即归还，避免小窗口/小读取时发送方永久阻塞）；
-  - `consumed >= max(W/4, 1)`。
+- 应用 `Read` 从缓冲取走 `n` 字节后累计 `consumed += n`。仅当 `consumed >= max(W/4, 1)` 时，接收方在 `ctrl` 的对应方向发布 `CREDIT(consumed)` 并清零 `consumed`；低于阈值的小读取不逐次发控制帧。
+- 批量归还不会让发送方永久阻塞：不变量为 `发送方 credit + 接收方 consumed + 接收方未读缓冲 = W`。发送方只有在 `credit == 0` 时才等待，此时 `consumed + 未读缓冲 = W`；只要应用继续读取，当未读缓冲被读空时 `consumed == W >= max(W/4, 1)`，必然触发一次 `CREDIT`。
 - 初始 credit：服务端在 `ACCEPT` 之后立即在 `ctrl.s2c` 发布 `CREDIT(W_server)`；客户端在进入已建立状态后立即在 `ctrl.c2s` 发布 `CREDIT(W_client)`。
 - 双方窗口可以不同；每个方向的发送上限由接收方窗口决定。接收方只在应用真正消费数据后才归还相应信用，且只归还到自身窗口允许的额度，因此未读缓冲不会超过 `W`。
+- 实现上接收队列按到达顺序持有每条 DATA 帧的负载切片，`Read` 直接从队首切片拷贝，不再把负载复制进会话自己的接收缓冲；被读尽的切片立即释放引用。
 
 ## 6. 心跳、PONG 与空闲超时
 
@@ -196,7 +206,7 @@ NATS 发布失败会以包装后的 NATS 错误使会话失败。同一方向的
 `Close` 幂等，后续调用返回 `nil`；从不关闭借用的 `*nats.Conn`。
 
 1. 在锁内置 `localClosed` 并唤醒所有等待者（阻塞在 credit 上的 `Write`、阻塞的 `Read`、deadline 等待者）。
-2. 取得发送串行锁，等待已经开始排版的 `Write` 把当前分片发布完，保证 `FIN` 不会越过仍在发送的 DATA 帧。
+2. 取得发送串行锁，等待已经开始排版的 `Write` 把当前分片发布完；若仍有待发布字节，先将其发布为 DATA 帧，保证 `FIN` 不会越过仍在发送的数据。
 3. 若会话已建立、尚未发送过 FIN 且没有失败，分配下一个 `sseq` 并尽力在数据 subject 上发布 `FIN`（发布失败被忽略——对端可能已经消失）。失败或从未建立的会话不发 FIN。
 4. `terminate`：幂等释放订阅（取消订阅并关闭状态 watcher）、停止定时器、关闭 `done`、调用 listener 的移除钩子（服务端会话）。正常关闭不触发错误处理回调。
 

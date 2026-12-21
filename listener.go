@@ -240,7 +240,7 @@ func (l *listener) startServerSession(s *session, subj sessionSubjects, chunk in
 	}
 
 	s.mu.Lock()
-	s.established = true
+	s.established.Store(true)
 	s.startTimersLocked()
 	s.mu.Unlock()
 	go s.watch(dataSub)

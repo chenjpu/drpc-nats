@@ -45,11 +45,11 @@ func TestBenchmarkBudgets(t *testing.T) {
 	}
 	budgets := []benchBudget{
 		// One 8-byte echo round trip over default options.
-		{name: "BenchmarkPingPong", fn: BenchmarkPingPong, allocs: 26, bytes: 2000},
+		{name: "BenchmarkPingPong", fn: BenchmarkPingPong, allocs: 13, bytes: 800},
 		// 8 MiB one-way transfer in 32 KiB writes with default chunk/window.
-		{name: "BenchmarkStream", fn: BenchmarkStream, allocs: 2600, bytes: 28 << 20},
+		{name: "BenchmarkStream", fn: BenchmarkStream, allocs: 1200, bytes: 21 << 20},
 		// One complete drpc unary RPC including NATS round trip.
-		{name: "BenchmarkDRPCUnary", fn: BenchmarkDRPCUnary, allocs: 50, bytes: 5500},
+		{name: "BenchmarkDRPCUnary", fn: BenchmarkDRPCUnary, allocs: 32, bytes: 3800},
 	}
 	for _, budget := range budgets {
 		result := testing.Benchmark(budget.fn)

@@ -15,10 +15,12 @@
 package drpcnats
 
 import (
+	"encoding/binary"
 	"io"
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -34,18 +36,33 @@ const (
 	roleServer
 )
 
+const (
+	// writeCoalesceThreshold is the Write size from which data is gathered in
+	// the pending frame instead of being published synchronously. Writes that
+	// find data already pending always join it. Smaller lone writes keep the
+	// zero-delay path that request/response RPCs depend on.
+	writeCoalesceThreshold = 1 << 10
+	// writeFlushDelay bounds how long pending bytes wait for another write or
+	// a read to flush them when the application never calls Read again.
+	writeFlushDelay = 100 * time.Microsecond
+)
+
 // session is a single reliable byte stream between one client and one server,
 // carried over four NATS subjects. It implements net.Conn (and therefore
 // drpc.Transport).
 //
 // Locking:
 //
-//   - mu guards all mutable state below and the wake channel.
-//   - sendMu serializes the publish of data frames with the publish of the FIN
-//     frame so sequence numbers stay in order even when Close races Write.
-//     Lock order is sendMu before mu; mu is never held while publishing data.
-//   - wake is closed and replaced on every state change, which unblocks Read
-//     and Write waiters without a per-waiter channel.
+//   - mu guards all mutable state below and the condition variables. Read
+//     waiters sleep on readCond and Write waiters on writeCond.
+//   - sendMu serializes the publish of data frames with each other and with
+//     the FIN frame so sequence numbers stay in order even when Close races
+//     Write. Lock order is sendMu before mu; mu is never held while publishing
+//     data.
+//   - Data frames may carry bytes from several Write calls: the sender gathers
+//     writes in wbuf until the frame is full or a flush trigger arrives (see
+//     Write and flushPending). The wire format is unchanged because a DATA
+//     frame payload is an opaque piece of the byte stream.
 type session struct {
 	nc      *nats.Conn
 	cfg     config
@@ -67,28 +84,40 @@ type session struct {
 
 	mu         sync.Mutex
 	sendMu     sync.Mutex
-	wake       chan struct{}
+	readCond   *sync.Cond
+	writeCond  *sync.Cond
 	done       chan struct{}
 	terminated bool
 
-	established bool
+	established atomic.Bool
 	localClosed bool
 	peerFin     bool
 	finSent     bool
 	failed      error
 
-	// Receive state. rbuf[roff:] is the unread data, rseq is the next expected
-	// data-subject sequence number, and consumed counts bytes read by the
-	// application that have not yet been turned into a credit frame.
-	rbuf     []byte
-	roff     int
+	// Receive state. rq[rqHead][rqOff:] is the unread data in arrival order,
+	// rqBytes is the total unread payload bytes (used for window enforcement),
+	// rseq is the next expected data-subject sequence number, and consumed
+	// counts bytes read by the application that have not yet been turned into
+	// a credit frame. Queued payload slices are owned by this session: nats.go
+	// allocates a fresh message per delivery and never reuses its Data.
+	rq       [][]byte
+	rqHead   int
+	rqOff    int
+	rqBytes  int
 	rseq     uint64
 	consumed uint64
 
 	// Send state. sseq is the next sequence number to publish, and credit is
-	// how many more payload bytes the peer allows us to send.
-	sseq   uint64
-	credit uint64
+	// how many more payload bytes the peer allows us to send, including bytes
+	// already reserved in wbuf. wbuf[:frameHeaderSize] is reserved for the
+	// frame header and wbuf[frameHeaderSize:] holds payload bytes not yet
+	// published; wspare is one detached buffer kept for reuse.
+	sseq       uint64
+	credit     uint64
+	wbuf       []byte
+	wspare     []byte
+	flushTimer *time.Timer
 
 	lastRecv  time.Time
 	idleTimer *time.Timer
@@ -110,7 +139,7 @@ func newSession(nc *nats.Conn, cfg config, r role, service string, subj sessionS
 	if threshold < 1 {
 		threshold = 1
 	}
-	return &session{
+	s := &session{
 		nc:              nc,
 		cfg:             cfg,
 		role:            r,
@@ -119,10 +148,13 @@ func newSession(nc *nats.Conn, cfg config, r role, service string, subj sessionS
 		chunk:           chunk,
 		window:          window,
 		creditThreshold: threshold,
-		wake:            make(chan struct{}),
 		done:            make(chan struct{}),
+		wbuf:            make([]byte, frameHeaderSize),
 		lastRecv:        time.Now(),
 	}
+	s.readCond = sync.NewCond(&s.mu)
+	s.writeCond = sync.NewCond(&s.mu)
+	return s
 }
 
 // dataSubject is the subject this end publishes DATA and FIN frames on.
@@ -143,28 +175,31 @@ func (s *session) ctrlSubject() string {
 
 // notifyLocked wakes every Read and Write waiter. The caller must hold s.mu.
 func (s *session) notifyLocked() {
-	close(s.wake)
-	s.wake = make(chan struct{})
+	s.readCond.Broadcast()
+	s.writeCond.Broadcast()
 }
 
-// waitOn blocks until ch is closed or deadline passes. A zero deadline waits
-// without a timer. The caller re-checks the condition after waitOn returns, so
-// a stale timer firing concurrently with a state change is harmless.
-func waitOn(ch <-chan struct{}, deadline time.Time) {
+// waitLocked blocks on cond until it is signaled or deadline passes. The
+// caller must hold s.mu, which cond.Wait releases while sleeping; a zero
+// deadline waits without a timer. Callers re-check their condition after
+// returning, so a spurious wakeup or a stale timer is harmless.
+func waitLocked(cond *sync.Cond, deadline time.Time) {
 	if deadline.IsZero() {
-		<-ch
+		cond.Wait()
 		return
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		return
 	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
-	select {
-	case <-ch:
-	case <-timer.C:
-	}
+	mu := cond.L
+	timer := time.AfterFunc(remaining, func() {
+		mu.Lock()
+		cond.Broadcast()
+		mu.Unlock()
+	})
+	cond.Wait()
+	timer.Stop()
 }
 
 // startTimersLocked arms the idle timer (both roles) and the heartbeat timer
@@ -310,6 +345,16 @@ func (s *session) terminate() {
 	dataSub, ctrlSub := s.dataSub, s.ctrlSub
 	s.dataSub, s.ctrlSub = nil, nil
 	s.stopTimersLocked()
+	if s.flushTimer != nil {
+		s.flushTimer.Stop()
+		s.flushTimer = nil
+	}
+	// Pending bytes will never be published and queued payloads will never be
+	// read, so drop both to let their NATS message buffers be collected.
+	s.wbuf = nil
+	s.wspare = nil
+	clear(s.rq)
+	s.rq, s.rqHead, s.rqOff, s.rqBytes = nil, 0, 0, 0
 	s.notifyLocked()
 	close(s.done)
 	s.mu.Unlock()
@@ -344,12 +389,12 @@ func (s *session) attachSub(sub *nats.Subscription, data bool) bool {
 
 // onDataMsg is the NATS callback for the peer-to-us data subject.
 func (s *session) onDataMsg(msg *nats.Msg) {
-	if s.role == roleClient && !s.isEstablished() {
-		// Still handshaking: the frame is ACCEPT or REFUSE. Copy it because
-		// msg.Data is only valid for the duration of the callback. A nil frame
-		// marks a NATS "no responders" status message (empty payload with a
-		// Status header) sent by the server when nobody listens on the open
-		// subject; the protocol itself never sets headers.
+	if s.role == roleClient && !s.established.Load() {
+		// Still handshaking: the frame is ACCEPT or REFUSE. Copy it so the
+		// handshake path owns its slice independently of the NATS message. A
+		// nil frame marks a NATS "no responders" status message (empty payload
+		// with a Status header) sent by the server when nobody listens on the
+		// open subject; the protocol itself never sets headers.
 		var data []byte
 		if msg.Header.Get("Status") == "" {
 			// make (not append to nil) so a valid zero-length payload stays
@@ -357,7 +402,7 @@ func (s *session) onDataMsg(msg *nats.Msg) {
 			data = make([]byte, len(msg.Data))
 			copy(data, msg.Data)
 		}
-		for !s.isEstablished() {
+		for !s.established.Load() {
 			select {
 			case s.handshakeCh <- data:
 				return
@@ -369,14 +414,6 @@ func (s *session) onDataMsg(msg *nats.Msg) {
 		}
 	}
 	s.handleData(msg.Data)
-}
-
-// isEstablished reports whether the handshake has completed.
-func (s *session) isEstablished() bool {
-	s.mu.Lock()
-	established := s.established
-	s.mu.Unlock()
-	return established
 }
 
 // handleData validates one data-subject frame and appends it to the receive
@@ -419,13 +456,18 @@ func (s *session) handleData(data []byte) {
 		return
 	}
 
-	if len(s.rbuf)-s.roff+len(payload) > s.window {
+	// Queued payloads reference the message buffer nats.go allocated for this
+	// delivery; it is never reused, so no copy into the session is needed. The
+	// window still bounds the total queued bytes, and consumed chunks are
+	// cleared by Read so their buffers can be collected.
+	if s.rqBytes+len(payload) > s.window {
 		s.mu.Unlock()
 		s.fail(protocolErrorf("peer exceeded receive window of %d bytes", s.window))
 		return
 	}
-	s.rbuf = append(s.rbuf, payload...)
-	s.notifyLocked()
+	s.rq = append(s.rq, payload)
+	s.rqBytes += len(payload)
+	s.readCond.Signal()
 	s.mu.Unlock()
 }
 
@@ -481,7 +523,7 @@ func (s *session) onCredit(data []byte) {
 	}
 	s.credit += amount
 	s.touchLocked()
-	s.notifyLocked()
+	s.writeCond.Broadcast()
 	s.mu.Unlock()
 }
 
@@ -515,161 +557,246 @@ func (s *session) publishCredit(amount uint64) error {
 	return nil
 }
 
-// Read implements net.Conn. It returns buffered data first; after the peer's
-// FIN has been received and all data consumed it returns io.EOF. A protocol or
-// transport failure is returned as the session's failure error.
+// Read implements net.Conn. It returns queued data first; after the peer's FIN
+// has been received and all data consumed it returns io.EOF. A protocol or
+// transport failure is returned as the session's failure error. Before a Read
+// blocks it publishes any outbound data still waiting in the pending frame, so
+// a handler that wrote a reply while this Read was already blocked does not
+// wait for the flush timer.
 func (s *session) Read(p []byte) (int, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	for {
 		if s.localClosed {
-			s.mu.Unlock()
 			return 0, ErrClosed
 		}
 		if s.failed != nil {
-			err := s.failed
-			s.mu.Unlock()
-			return 0, err
+			return 0, s.failed
 		}
 
-		if len(s.rbuf)-s.roff > 0 {
+		if s.rqBytes > 0 {
 			if len(p) == 0 {
-				s.mu.Unlock()
 				return 0, nil
 			}
-			n := copy(p, s.rbuf[s.roff:])
-			s.roff += n
-			s.consumed += uint64(n) //nolint:gosec // copy returns n in [0, len(p)], so n is never negative.
+			n := s.popReceivedLocked(p)
+			s.consumed += uint64(n) //nolint:gosec // popReceivedLocked returns n in [0, len(p)], so n is never negative.
 			grant := s.accountReadLocked()
 			s.mu.Unlock()
-
 			if grant > 0 {
 				if err := s.publishCredit(grant); err != nil {
 					s.fail(err)
 				}
 			}
+			s.mu.Lock()
 			return n, nil
 		}
 
 		if s.peerFin {
-			s.mu.Unlock()
 			return 0, io.EOF
 		}
 		if len(p) == 0 {
-			s.mu.Unlock()
 			return 0, nil
 		}
-		if deadline := s.readDeadline; !deadline.IsZero() && !time.Now().Before(deadline) {
+		if len(s.wbuf) > frameHeaderSize {
 			s.mu.Unlock()
+			err := s.flushPending()
+			s.mu.Lock()
+			if err != nil {
+				return 0, err
+			}
+			continue
+		}
+		if deadline := s.readDeadline; !deadline.IsZero() && !time.Now().Before(deadline) {
 			return 0, os.ErrDeadlineExceeded
 		}
-
-		wake, deadline := s.wake, s.readDeadline
-		s.mu.Unlock()
-		waitOn(wake, deadline)
-		s.mu.Lock()
+		waitLocked(s.readCond, s.readDeadline)
 	}
 }
 
-// accountReadLocked compacts the receive buffer after bytes were copied out
-// and returns the number of consumed bytes to grant back as credit, if any.
-// The caller must hold s.mu.
-func (s *session) accountReadLocked() uint64 {
-	if s.roff == len(s.rbuf) {
-		s.rbuf = s.rbuf[:0]
-		s.roff = 0
-	} else if s.roff >= len(s.rbuf)/2 {
-		remaining := copy(s.rbuf, s.rbuf[s.roff:])
-		s.rbuf = s.rbuf[:remaining]
-		s.roff = 0
-	}
-
-	switch {
-	case len(s.rbuf) == 0:
-		// The queue is empty: flush any consumption so a peer blocked on
-		// credit can make progress even below the threshold.
-		grant := s.consumed
-		s.consumed = 0
-		return grant
-	case s.consumed >= s.creditThreshold:
-		grant := s.consumed
-		s.consumed = 0
-		return grant
-	default:
-		return 0
-	}
-}
-
-// Write implements net.Conn. It splits p into chunks, waits for peer credit
-// when the window is exhausted, and publishes each chunk as a sequenced DATA
-// frame. It returns only when all of p has been published or an error occurs.
-func (s *session) Write(p []byte) (int, error) {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-
-	total := 0
-	for {
-		s.mu.Lock()
-		if s.localClosed {
-			s.mu.Unlock()
-			return total, ErrClosed
+// popReceivedLocked copies unread bytes from the front queued chunk into p,
+// releases chunks as they are exhausted, and reports how many bytes were
+// copied. The caller must hold s.mu and check that s.rqBytes > 0.
+func (s *session) popReceivedLocked(p []byte) int {
+	chunk := s.rq[s.rqHead]
+	n := copy(p, chunk[s.rqOff:])
+	s.rqOff += n
+	s.rqBytes -= n
+	if s.rqOff == len(chunk) {
+		s.rq[s.rqHead] = nil
+		s.rqHead++
+		s.rqOff = 0
+		if s.rqHead == len(s.rq) {
+			s.rq = s.rq[:0]
+			s.rqHead = 0
 		}
-		if s.failed != nil {
-			err := s.failed
+	}
+	return n
+}
+
+// accountReadLocked returns the number of consumed bytes to grant back as
+// credit, if any. The caller must hold s.mu. Credit is returned in batches of
+// at least creditThreshold bytes: the peer starts with the full window, so it
+// can always make progress until it has sent a whole window, by which time the
+// application's consumption has reached the threshold and replenished it.
+// Returning credit only in batches keeps request/response traffic, which reads
+// small messages one at a time, from turning every read into a control message.
+func (s *session) accountReadLocked() uint64 {
+	if s.consumed >= s.creditThreshold {
+		grant := s.consumed
+		s.consumed = 0
+		return grant
+	}
+	return 0
+}
+
+// writeErrorLocked reports why Write cannot accept more data. The caller must
+// hold s.mu.
+func (s *session) writeErrorLocked() error {
+	if s.localClosed || s.peerFin {
+		return ErrClosed
+	}
+	return s.failed
+}
+
+// Write implements net.Conn. It copies p into the pending frame while the peer
+// grants credit, publishes full frames (and lone writes below
+// writeCoalesceThreshold) synchronously, and returns once all of p has been
+// accepted. Accepted bytes still in the pending frame are flushed by the next
+// full frame, by a Read that is about to block, by writeFlushDelay, or by
+// Close before FIN; a publish failure is reported by the call that flushes the
+// frame and through the error handler.
+func (s *session) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		s.mu.Lock()
+		if err := s.writeErrorLocked(); err != nil {
 			s.mu.Unlock()
 			return total, err
 		}
-		if s.peerFin {
-			s.mu.Unlock()
-			return total, ErrClosed
-		}
-		if len(p) == 0 {
-			s.mu.Unlock()
-			return total, nil
-		}
-
-		if s.credit > 0 {
-			n := len(p)
-			if n > s.chunk {
-				n = s.chunk
+		if s.credit == 0 {
+			pending := len(s.wbuf) > frameHeaderSize
+			deadline := s.writeDeadline
+			if !pending && !deadline.IsZero() && !time.Now().Before(deadline) {
+				s.mu.Unlock()
+				return total, os.ErrDeadlineExceeded
 			}
-			if uint64(n) > s.credit {
-				// n is capped at s.chunk (<= 16 MiB) just above, so the
-				// narrowed credit fits in int on every supported platform.
-				n = int(s.credit) //nolint:gosec // s.credit < n <= s.chunk <= 16 MiB.
+			if pending {
+				s.mu.Unlock()
+				if err := s.flushPending(); err != nil {
+					return total, err
+				}
+				continue
 			}
-			seq := s.sseq
-			s.sseq++
-			s.credit -= uint64(n)
+			waitLocked(s.writeCond, deadline)
 			s.mu.Unlock()
-
-			// Publishing happens under sendMu but outside mu, so Close cannot
-			// publish FIN ahead of this chunk and state waiters are not blocked
-			// by NATS buffering.
-			if err := s.nc.Publish(s.dataSubject(), newDataFrame(seq, p[:n])); err != nil {
-				err = publishError(err)
-				s.fail(err)
-				return total, err
-			}
-			total += n
-			p = p[n:]
 			continue
 		}
 
-		if deadline := s.writeDeadline; !deadline.IsZero() && !time.Now().Before(deadline) {
-			s.mu.Unlock()
-			return total, os.ErrDeadlineExceeded
+		pending := len(s.wbuf) - frameHeaderSize
+		n := min(len(p), s.chunk-pending)
+		if uint64(n) > s.credit { //nolint:gosec // n is in [1, s.chunk] and s.chunk is validated to [1, 16 MiB].
+			// n is capped at s.chunk (<= 16 MiB) just above, so the narrowed
+			// credit fits in int on every supported platform.
+			n = int(s.credit) //nolint:gosec // s.credit < n <= s.chunk <= 16 MiB.
 		}
-
-		wake, deadline := s.wake, s.writeDeadline
+		coalesce := pending > 0 || len(p) >= writeCoalesceThreshold
+		s.wbuf = append(s.wbuf, p[:n]...)
+		s.credit -= uint64(n) //nolint:gosec // n is in [1, s.chunk] and s.chunk is validated to [1, 16 MiB].
+		total += n
+		p = p[n:]
+		full := len(s.wbuf)-frameHeaderSize == s.chunk
+		if coalesce && !full {
+			if pending == 0 {
+				s.armFlushTimerLocked()
+			}
+			// Wake a Read blocked on this session so it can flush the pending
+			// frame before sleeping again instead of waiting for the timer.
+			s.readCond.Broadcast()
+			s.mu.Unlock()
+			continue
+		}
 		s.mu.Unlock()
-		waitOn(wake, deadline)
+		if err := s.flushPending(); err != nil {
+			return total, err
+		}
 	}
+	return total, nil
+}
+
+// armFlushTimerLocked schedules the pending-frame timer. The caller must hold
+// s.mu.
+func (s *session) armFlushTimerLocked() {
+	if s.flushTimer == nil {
+		s.flushTimer = time.AfterFunc(writeFlushDelay, s.onFlushTimer)
+		return
+	}
+	s.flushTimer.Reset(writeFlushDelay)
+}
+
+// onFlushTimer publishes pending bytes that no write, read, or close flushed.
+func (s *session) onFlushTimer() {
+	s.mu.Lock()
+	idle := s.terminated || s.failed != nil || len(s.wbuf) <= frameHeaderSize
+	s.mu.Unlock()
+	if idle {
+		return
+	}
+	_ = s.flushPending()
+}
+
+// flushPending publishes all pending payload as one DATA frame, serialized
+// with every other data frame and with FIN.
+func (s *session) flushPending() error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	return s.flushPendingLocked()
+}
+
+// flushPendingLocked publishes the pending payload as one DATA frame while
+// sendMu is held, so the frame cannot overtake an earlier publish or fall
+// behind FIN. The buffer is reused through wspare, which keeps steady-state
+// streaming free of per-frame allocations.
+func (s *session) flushPendingLocked() error {
+	s.mu.Lock()
+	if len(s.wbuf) <= frameHeaderSize || s.terminated || s.failed != nil {
+		if s.wbuf != nil {
+			s.wbuf = s.wbuf[:frameHeaderSize]
+		}
+		err := s.failed
+		s.mu.Unlock()
+		return err
+	}
+	seq := s.sseq
+	s.sseq++
+	buf := s.wbuf
+	buf[0] = msgData
+	binary.BigEndian.PutUint64(buf[1:frameHeaderSize], seq)
+	if s.wspare != nil {
+		s.wbuf = s.wspare
+		s.wspare = nil
+	} else {
+		s.wbuf = make([]byte, frameHeaderSize)
+	}
+	s.mu.Unlock()
+
+	err := s.nc.Publish(s.dataSubject(), buf)
+	if err != nil {
+		err = publishError(err)
+		s.fail(err)
+	}
+
+	s.mu.Lock()
+	if s.failed == nil && !s.terminated && s.wspare == nil {
+		s.wspare = buf[:frameHeaderSize]
+	}
+	s.mu.Unlock()
+	return err
 }
 
 // Close implements net.Conn. It is idempotent. The first call stops further
-// I/O, publishes a FIN frame after every chunk already handed to Write, and
-// releases the session's subscriptions and timers. It never closes the shared
-// NATS connection.
+// I/O, publishes any pending data frame before a FIN frame, and releases the
+// session's subscriptions and timers. It never closes the shared NATS
+// connection.
 func (s *session) Close() error {
 	s.mu.Lock()
 	if s.localClosed {
@@ -677,14 +804,16 @@ func (s *session) Close() error {
 		return nil
 	}
 	// Mark the session closed first so a Write blocked on credit wakes up and
-	// releases sendMu; otherwise waiting for sendMu below could deadlock.
+	// releases the send lock; otherwise waiting for sendMu below could
+	// deadlock.
 	s.localClosed = true
 	s.notifyLocked()
 	s.mu.Unlock()
 
 	s.sendMu.Lock()
+	flushErr := s.flushPendingLocked()
 	s.mu.Lock()
-	sendFin := s.established && !s.finSent && s.failed == nil
+	sendFin := flushErr == nil && s.established.Load() && !s.finSent && s.failed == nil
 	var seq uint64
 	if sendFin {
 		s.finSent = true

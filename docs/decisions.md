@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 开发中（未发布），ADR-001 ~ ADR-017 |
+| 状态 | 开发中（未发布），ADR-001 ~ ADR-018 |
 | 格式 | 每条记录：状态、背景、决策、后果、已否决的备选 |
 | 相关文档 | [protocol.md](protocol.md)、[deployment.md](deployment.md)、[benchmarks.md](benchmarks.md)、[dev-environment.md](dev-environment.md)、[README](../README.md) |
 
@@ -108,7 +108,7 @@
 
 ## ADR-005 基于 credit 的字节级流控，发送方初始 credit 为 0
 
-**状态**：采纳。
+**状态**：采纳（credit 归还时机由 ADR-018 修订为按 `max(W/4, 1)` 批量归还；其余不变）。
 
 **背景**：NATS 订阅缓冲不是无界的；如果发送方不受限制地发布，`nats.go` 会把订阅判为慢消费者并丢消息，而丢消息在 ADR-004 下等于会话失败。需要端到端背压。
 
@@ -163,7 +163,7 @@
 
 ## ADR-007 FIN 半关闭、本地 Close 保序，失败即整条会话
 
-**状态**：采纳。
+**状态**：采纳（`Close` 先刷出写合并挂起字节再发 `FIN` 的细节由 ADR-018 补充；其余不变）。
 
 **背景**：`drpcserver`/`drpcconn` 依赖 `io.EOF` 判断对端正常结束，依赖错误判断异常。`net.Conn.Close` 必须幂等，且不能在仍有 DATA 分片在发送时把 FIN 插到前面。
 
@@ -487,3 +487,61 @@
 - 只写一次性 shell 压力脚本、不纳入 `go test`：脚本容易与 API 漂移且 CI 不会执行；`TestSoak` 复用测试基建、清理设施与资源门禁，既能默认短跑也能加长。
 - 把 soak 时长写死为只由 `-short`/构建标签控制：环境变量更直接，默认短跑保证代码路径常被覆盖，`0` 又可按需完全跳过。
 - 用绝对值断言堆/goroutine 上限：不同平台和 `-race` 下基线不同；相对负载前基线的增长判据在 Windows、Linux 与 race 模式下都更稳定。
+
+---
+
+## ADR-018 数据路径调优：批量归还 credit、写合并、零拷贝接收与调参扫描
+
+**状态**：采纳（修订 ADR-005 的 credit 归还时机与 ADR-007 的待发布字节刷出细节；不改变线协议版本、默认参数与公开 API）。
+
+**背景**：P2 基准显示 `drpc-nats` 的一元 RPC 约 88 µs（TCP 对照约 32 µs）、流式 8 MiB 约 1.4–2.0 GB/s（TCP 对照 7–12 GB/s），分配次数与字节数明显偏高。目标是在不 fork `nats-server`/`nats.go`、不改变原版 NATS 兼容性、不修改 drpc、不定义新 RPC 线协议的前提下，先用调参扫描与库实现层优化回收性能，量化前后对比，并把结论写入文档：流式与 TCP 的差距尽量从约 5 倍压到 2–3 倍，一元 RPC 保持在 TCP 的 2 倍左右。
+
+前期评估已否决 fork NATS 或改用 NATS 流原语：fork 服务端需同时 fork 客户端并失去 ACL/集群/leaf node 兼容，而且字节经过 NATS 的那一跳无法消除。nats.go v1.56.0 的事实是：`Subscribe` 回调每条消息分配新 `Msg` 并复制载荷（官方允许回调返回后保留 `Msg`/`Data`）；`Publish`/`PublishMsg` 都把负载复制进内部写缓冲，发送端公开 API 没有零拷贝路径。因此库内能回收的是多余的 credit 控制消息、多余的载荷复制、每帧分配与等待机制，而不是 NATS 自身的每条消息成本。
+
+**决策**：
+
+1. **CREDIT 批量归还**（修订 ADR-005）：`accountReadLocked` 仅当 `consumed >= max(window/4, 1)` 时返回 `consumed` 并清零，不再在“未读缓冲清空”时立即归还。正确性不变量为 `发送方 credit + 接收方 consumed + 接收方未读缓冲 = window`；发送方只有在 `credit == 0` 时阻塞，此时 `consumed + 未读缓冲 = window`，只要应用继续读取，最终必然达到阈值并触发一次 `CREDIT`；应用不读则发送方按设计阻塞在背压上。
+2. **写合并**：会话维护 `wbuf`，`wbuf[:frameHeaderSize]` 预留 9 字节帧头，`wbuf[frameHeaderSize:]` 累积尚未发布的负载。`Write` 在 `pending > 0 || len(p) >= 1 KiB` 时把字节追加进 `wbuf`，填满协商分片（`chunk_eff`）立即发布为一条 DATA 帧；单独小于 1 KiB 的写入同步发布，保持请求/响应与小帧的零额外延迟。未填满的挂起帧在以下时机刷新：100 µs 定时器到期、本会话 `Read` 即将阻塞前、下一次达到分片大小、本地 `Close`（先发布挂起帧再发 `FIN`）。`flushPending` 用 `sendMu` 与 `Close` 及所有 DATA 发布串行化，序号与 `FIN` 顺序不变。发布使用 `wspare` 双缓冲复用，稳态流式发送每帧零分配。DATA 帧负载是不透明字节流，帧格式与线协议 v1 不变。**语义变化**：`Write` 返回时接受的字节可能仍在挂起缓冲中；异步刷新（定时器/阻塞前 `Read`/`Close`）发现的发布失败会令会话失败，通过 `WithErrorHandler` 与后续 `Read`/`Write` 报告。
+3. **零拷贝接收队列**：`rq [][]byte` 按到达顺序直接持有 `nats.go` 为每条投递分配的 `Msg.Data` 切片（该切片在本会话读尽前不会被复用），`Read` 从队首切片直接拷贝到调用方缓冲，读尽即置 `nil` 释放引用；`terminate` 清空队列。接收窗口仍按 `rqBytes` 严格限制未读总量。
+4. **等待与握手路径**：阻塞读写改用 `sync.Cond`（`readCond`/`writeCond`），deadline 用 `time.AfterFunc` 唤醒；`established` 改为 `atomic.Bool`，去掉每条入站消息检查握手状态的加锁路径。`touchLocked` 仍记录接收时间并重排空闲定时器。`onDataMsg` 中客户端握手回复的注释修正：nats.go 不复用 `Msg.Data`，但仍复制一份作为握手路径自己的切片以明确所有权。
+5. **默认值保持不变**：`DefaultChunkSize=64 KiB`、`DefaultWindow=4 MiB` 继续遵循 ADR-014（`TestDefaults` 不变）。调参扫描表明 128–512 KiB 分片能把流式吞吐从约 2.0 提升到约 2.1–2.5 GB/s、分配从约 925 降到约 250–570 allocs/op，窗口增大到 4 MiB 以上没有可测收益；因此在文档中给出“批量流式可设 `WithChunkSize(256 KiB)`”的建议，但不由库静默改默认值。
+6. **可量化、可复现的工具与测试**：
+   - `bench_tuning_test.go`：`DRPCNATS_BENCH_SWEEP=1` 门控的 `BenchmarkTuningStream`、`BenchmarkTuningPingPong`、`BenchmarkTuningUnary` 与 `BenchmarkTuningRawNATS`（纯 core NATS 8 MiB 发布/回调接收，作为 NATS 管道上限参照）；普通 `go test -bench .` 只跑原有六个基准。
+   - `coalesce_test.go`/`coalesce_internal_test.go`：挂起帧经定时器/`Close`/阻塞前 `Read` 刷出、并发写完整不交错、部分分片写超时行为、多个小写合并进一条 DATA 帧、小于阈值的单写同步发布、CREDIT 按阈值批量归还。
+   - `bench_budget_test.go` 收紧为 PingPong 13 allocs/800 B、Stream 1200 allocs/21 MiB、DRPCUnary 32 allocs/3800 B。
+   - `docs/protocol.md` §5 更新发送/写合并/批量归还语义；`docs/benchmarks.md` 更新优化前后 A/B、调参扫描与裸 NATS 上限；`docs/dev-environment.md` 更新预算表。
+
+**实测**（2026-12-21；WSL2 Ubuntu，Go 1.27.5 linux/amd64，i7-13700F，`taskset -c 0-3`，进程内 `nats-server/v2 v2.15.4`，`-benchtime=3s -count=3 -benchmem`，中位数，括号为范围）：
+
+| 基准 | 优化前 `4eda1d9` | 优化后 | 相对变化 |
+|---|---:|---:|---|
+| `BenchmarkTCPPingPong` | 4,523 ns（4,517–4,524） | 4,459 ns（4,427–4,477） | 对照 |
+| `BenchmarkPingPong` | 46,143 ns（44,745–47,637）；1,812 B / 24 allocs | 61,865 ns（61,634–62,446）；721 B / 12 allocs | 延迟 +34%；分配 -50%/-60% |
+| `BenchmarkTCPStream` | 9,913 MB/s（6,956–11,355） | 11,385 MB/s（11,365–12,619） | 对照（波动大） |
+| `BenchmarkStream` | 2,066 MB/s（1,836–2,139）；26.49 MB / 1,935 allocs | 2,006 MB/s（1,974–2,141）；19.69 MB / 925 allocs | 吞吐持平（噪声内）；分配 -52%/-26% |
+| `BenchmarkTCPDRPCUnary` | 31,790 ns（30,274–33,811）；1,896 B / 10 allocs | 29,955 ns（29,928–30,084）；1,897 B / 10 allocs | 对照 |
+| `BenchmarkDRPCUnary` | 79,062 ns（76,164–83,177）；5,112 B / 47 allocs | 47,383 ns（47,229–47,774）；3,385 B / 30 allocs | 延迟 -40%（TCP 的 2.49 → 1.58 倍）；分配 -36%/-34% |
+
+调参扫描（`-benchtime=2s -count=2`，Stream，8 MiB 单向）：
+
+- `window=4 MiB` 时 chunk 16/32/64/128/256/512 KiB/1 MiB 的吞吐分别约 2.49/2.18/1.88/2.12/2.35/2.41/2.09 GB/s，分配分别约 2,404/1,392/923/566/364/245/210 allocs/op；16 KiB 的吞吐峰值伴随 2.4 倍分配，复测波动大，不作为推荐。256 KiB 分片的 window 8/16/32 MiB 与 4 MiB 吞吐相近（约 2.1–2.4 GB/s），窗口增大无收益。
+- PingPong 与 Unary 在扫描范围内基本不变：PingPong 约 59–62 µs、721 B/12 allocs；Unary 约 46–48 µs、3,383 B/30 allocs。
+- `BenchmarkTuningRawNATS`（纯 core NATS，8 MiB）：64 KiB 消息 1,280–1,866 MB/s（约 18.5 MB/910 allocs）、256 KiB 2,024–2,196 MB/s、1 MiB 1,854–1,902 MB/s。**即 NATS 管道自身的天花板就是约 1.3–2.2 GB/s**，而 `drpc-nats` 默认配置已达约 2.0–2.1 GB/s、256 KiB 约 2.3–2.4 GB/s，分配（925 allocs/op）与裸 NATS 的 911 allocs/op 相当。
+- 额外实验（临时测试，未入库）：把发送端 `*nats.Conn` 的 `nats.WriteBufferSize` 从默认 32 KiB 调大，64 KiB 分片下 32 KiB/256 KiB/1 MiB/4 MiB 分别约 2.07/1.98/2.22/2.43 GB/s（3 次中位）；256 KiB 分片下各档约 2.3–2.4 GB/s。属于调用方可选的 NATS 连接调优，已记入 `docs/benchmarks.md`。
+
+**后果**：
+
+- **一元 RPC 达标**：由约 79 µs 降到约 47 µs，分配 47 → 30 次，与 loopback TCP 的差距由约 2.5 倍降到约 1.6 倍，满足“一元保持在 2 倍左右”的目标。
+- **流式差距无法压到 TCP 的 2–3 倍**：同机裸 NATS 的回调发布/订阅只有约 1.3–2.2 GB/s，而 loopback TCP 为 7–12.6 GB/s（自身波动 ±30%）；`drpc-nats` 的会话层已经贴住 NATS 管道上限，差距主体是 NATS server 解析/路由与 `nats.go` 的每消息分配拷贝，不 fork NATS 无法消除。优化实际把流式分配减半（1,935 → 925 allocs/op、26.5 → 19.7 MB/op），吞吐在默认 64 KiB 分片下与优化前持平；采用 `WithChunkSize(256 KiB)` 可到约 2.3–2.4 GB/s（相对默认约 +15%），但仍约为 TCP 的 4–5 倍。需要更高吞吐应按多会话/多连接并行扩展。
+- **PingPong 权衡**：批量归还 credit 使 8 字节回显由约 46 µs 退化到约 62 µs，分配减半（24 → 12 allocs、1.8 KB → 0.7 KB）。A/B 实验表明“读空即归还”能让 PingPong 回到约 45–62 µs 区间（client-only 约 49 µs、both 约 44–47 µs），但会让一元 RPC 从约 47 µs 升到约 68–70 µs（server 侧每条小 RPC 多一条独立 NATS 控制消息）、流式分配大增；PingPong 非本次目标且其绝对延迟仍由 NATS 往返主导，故保留批量归还。
+- **语义边界**：使用 `Write` 的代码必须接受“返回时字节可能尚在挂起缓冲”的语义；通过 `net.Conn`/drpc 使用时字节流不变。`Close` 保证挂起字节先于 `FIN` 发布；异步发布失败通过 `WithErrorHandler` 与后续调用报告，正常关闭不触发错误回调。
+- **内存行为**：接收队列在读完前持有每条 NATS 消息的负载切片，未读总量仍由窗口严格限制，读尽后立即释放；`terminate` 清空队列与双缓冲，避免会话对象保留大块 NATS 消息内存。
+- **测试覆盖**：新增写合并/刷出/并发/批量 credit 用例；既有 `TestSmallReadsGrantCredit`、`TestWindowViolation`、`TestWriteDeadline`、`TestConcurrentFullDuplex`、`TestDocumentationConsistency` 在批量 CREDIT 下继续通过（`TestSmallReadsGrantCredit` 断言小窗口下以窗口读数仍能触发归还）。
+
+**已否决**：
+
+- 读空缓冲即归还 credit（原 ADR-005 行为）：PingPong 快约 15 µs，但每次小 RPC 多 2 条 NATS 控制消息使 Unary 慢约 22 µs、流式分配增加且吞吐不升；以非目标指标换取 Unary 回归不划算。
+- fork `nats-server`/`nats.go` 或绕过公开 API 复用 NATS 内部缓冲：破坏原版兼容、维护成本高，且最多省掉每条消息的拷贝，无法省掉 NATS server 解析/路由一跳；不采纳。
+- 用 NATS header 携带帧头或 `PublishMsg` 试图零拷贝：DATA 帧保持纯 PUB（无 NATS header）是协议约束，且 `PublishMsg` 与 `Publish` 同样复制负载，不能消除发送端复制。
+- 把默认分片改成 256 KiB 或更大窗口：默认值对齐 drpc `drpcwire`（ADR-014）；扫描收益有限且增加帧粒度对大包的等待/重排成本，按需通过选项启用即可。
+- 在 `Write` 中固定等满一个分片才发布：会让小帧等待 100 µs 或更久，破坏一元 RPC 延迟；改为“小写入同步发布、大写入/已有挂起时合并”的双路径。
