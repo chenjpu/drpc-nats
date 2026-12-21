@@ -92,7 +92,15 @@ conn := pool.Get(ctx, "echo", func(ctx context.Context, _ string) (*drpcconn.Con
 client := testpb.NewDRPCEchoClient(conn)
 ```
 
-被取消的进行中调用会让 drpc 关闭整条客户端连接（drpc 自身的语义，与传输无关）；`drpcpool` 会自动跳过已阻塞/已关闭的连接并重新拨号。可运行的端到端示例（一元、三种流、元数据、`drpcerr` 错误码、取消、连接池）见 [`e2e_test.go`](e2e_test.go)。
+被取消的进行中调用会让 drpc 关闭整条客户端连接（drpc 自身的语义，与传输无关）；`drpcpool` 会自动跳过已阻塞/已关闭的连接并重新拨号。
+
+可运行示例：[`examples/echo`](examples/echo/README.md) 自带 `echopb` 生成代码与 Echo 服务实现（一元、客户端流、服务端流、双向流、元数据、`drpcerr` 错误码）。默认 demo 模式在进程内启动一个随机端口的 `nats-server`，无需外部依赖即可运行：
+
+```bash
+go run ./examples/echo
+```
+
+示例会依次演示一元调用、元数据、`drpcerr` 应用错误、三种流、`drpcpool` 并发与 `StopAccepting`/`ResumeAccepting` 摘流/恢复。连接已有 NATS 或分进程运行服务端/客户端的方式见 [`examples/echo/README.md`](examples/echo/README.md)。取消与更多失败路径的端到端测试见 [`e2e_test.go`](e2e_test.go)。
 
 ## API
 
@@ -173,6 +181,14 @@ golangci-lint run ./...
 go test -run '^$' -bench . -benchtime 1s -benchmem .
 go test -run '^TestBenchmarkBudgets$' -count=1 -v .
 
+# 示例测试（demo 与 server/client 模式；在进程内 NATS 上运行）
+go test -count=1 ./examples/...
+
+# 长时间 soak：默认 TestSoak 的 3 秒短跑已包含在 go test ./... 中；
+# 发布前用环境变量加长（PowerShell 写法与实测见 docs/dev-environment.md）
+DRPCNATS_SOAK_DURATION=10m go test -run '^TestSoak$' -count=1 -v -timeout=20m .
+DRPCNATS_SOAK_DURATION=3m go test -race -run '^TestSoak$' -count=1 -v -timeout=20m .
+
 # 帧解析/握手回复 fuzz（各 5 秒即可覆盖入口）
 go test -run '^$' -fuzz '^FuzzParseDataFrame$' -fuzztime 5s .
 go test -run '^$' -fuzz '^FuzzParseOpen$' -fuzztime 5s .
@@ -183,6 +199,7 @@ go test -run '^$' -fuzz '^FuzzParseCredit$' -fuzztime 5s .
 - 测试在进程内启动真实 `nats-server`（`internal/natstest`），不依赖外部服务；除传输/摘流/端到端外，还覆盖 hub+leaf 的 leaf node 拓扑（`leaf_test.go`）与最小权限/越权拒绝/租户前缀隔离（`acl_test.go`）。
 - TCP 对照基准（`BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`）与 NATS 基准成对运行，数字与 caveat 见 [`docs/benchmarks.md`](docs/benchmarks.md)。
 - `TestMain` 在所有测试结束后运行 `goleak`、NATS 服务端清理检查与 `internal/testgate` 资源门禁（goroutine、堆、描述符）。
+- `TestSoak`（`soak_test.go`）默认跑 3 秒短 soak：并发工作协程交替新建/关闭会话与复用 `drpcpool`，循环执行一元（含跨窗口大载荷）、元数据、三种流、`drpcerr` 错误与取消，同时摘流器反复 `StopAccepting`/`ResumeAccepting`；结束后按基线检查 goroutine 与堆增长。`DRPCNATS_SOAK_DURATION` 调整时长（`0` 跳过），`DRPCNATS_SOAK_WORKERS` 调整并发（默认 4，范围 1–32）。实测与发布前长时间 soak 记录见 [`docs/dev-environment.md`](docs/dev-environment.md)。
 - 文档结构检查 `TestDocumentationConsistency` 校验 ADR 编号连续唯一、文档相对链接可达、CHANGELOG 含 `[Unreleased]`。
 - CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：`build`（含 `GOARCH=386` vet）、`test`（文档检查、分配预算、`-race`）、`lint`（golangci-lint v2.15.0）、`vuln`（govulncheck，固定 Go 1.27.5）。
 - 本地环境、工具链与基准基线见 [`docs/dev-environment.md`](docs/dev-environment.md)。
@@ -200,7 +217,8 @@ protoc --go_out=paths=source_relative:. --go-drpc_out=paths=source_relative:. ec
 - [`docs/deployment.md`](docs/deployment.md)：部署指南（同集群与私有云/混合云拓扑、leaf node、readiness 与摘流、NATS ACL、账号/租户隔离、TLS/认证、限额、故障处理）。
 - [`docs/benchmarks.md`](docs/benchmarks.md)：drpc-nats 与 loopback TCP 对照基准的方法、实测参考与 caveat。
 - [`docs/decisions.md`](docs/decisions.md)：架构决策记录（ADR-001 起，只追加）。
-- [`docs/dev-environment.md`](docs/dev-environment.md)：本地工具链、提交前门禁、基准基线与常见坑。
+- [`docs/dev-environment.md`](docs/dev-environment.md)：本地工具链、提交前门禁、基准基线、soak 与发布前检查。
+- [`examples/echo/README.md`](examples/echo/README.md)：可直接 `go run` 的完整示例（demo 与分进程模式、参数说明）。
 - [`CHANGELOG.md`](CHANGELOG.md)：变更记录。
 
 ## 许可证

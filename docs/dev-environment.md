@@ -114,7 +114,47 @@ protoc --go_out=paths=source_relative:. --go-drpc_out=paths=source_relative:. ec
 
 生成文件带 `// Code generated ... DO NOT EDIT.` 标记，`.golangci.yml` 对生成文件使用 `generated: lax`。文件头保留项目版权声明。
 
-## 5. 常见坑
+## 5. Soak 与发布前检查
+
+`soak_test.go` 的 `TestSoak` 默认只跑 3 秒，随每次 `go test ./...` 执行；发布前需要显式加长。负载与判据见 ADR-017：并发工作协程交替新建/关闭会话与复用 `drpcpool`，循环执行小/中/大一元（大载荷跨窗口）、元数据、三种流、`drpcerr` 错误与取消，同时摘流协程反复 `StopAccepting`/`ResumeAccepting`；结束后检查 goroutine（基线 +8）与两次 GC 后堆增长（≤8 MiB），并要求每类操作都被执行过。
+
+```powershell
+# 短跑（默认 3 秒）已包含在全套测试中；单独跑并看检查点
+go test -run '^TestSoak$' -count=1 -v -timeout=20m .
+
+# 发布前长跑：非 race
+$env:DRPCNATS_SOAK_DURATION = '10m'
+go test -run '^TestSoak$' -count=1 -v -timeout=20m .
+Remove-Item Env:DRPCNATS_SOAK_DURATION
+
+# 发布前长跑：-race（Linux/WSL，按需加长）
+DRPCNATS_SOAK_DURATION=3m go test -race -run '^TestSoak$' -count=1 -v -timeout=20m .
+```
+
+- `DRPCNATS_SOAK_DURATION`：Go duration，未设置默认 `3s`，`0` 跳过（例如只跑其它用例时）。`DRPCNATS_SOAK_WORKERS`：并发工作协程数，默认 4，范围 1–32。
+- 拨号重试只针对 `nats.ErrNoResponders`、`ErrRefused` 与握手超时（`context.DeadlineExceeded`），每次退避 5ms；其他错误立即让 soak 失败并报告首个错误。
+- 日志里的 `soak checkpoint` 行给出运行中的堆、goroutine 与累计操作计数；`soak done` 行给出相对基线的堆增长、goroutine 变化与最终计数。`dial_retries` 随摘流窗口产生，属于预期现象。
+
+### 5.1 实测记录（2026-12-21，WSL2 linux/amd64，24 逻辑 CPU，Go 1.27.5）
+
+| 运行 | 时长 | 会话 | 一元 | 元数据 | 应用错误 | 客户端流 | 服务端流 | 双向流 | 取消 | 摘流/恢复 | 拨号重试 | 堆增长 | goroutine |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 非 race | 5m | 98,230 | 58,936 | 19,648 | 19,644 | 19,648 | 19,646 | 19,644 | 19,644 | 2,967 / 2,967 | 61,462 | +1,224 KiB | 24 → 19 |
+| `-race` | 3m | 33,845 | 20,304 | 6,772 | 6,768 | 6,772 | 6,772 | 6,768 | 6,764 | 1,778 / 1,777 | 32,606 | +865 KiB | 24 → 19 |
+
+- 非 race 的 5 分钟运行用于发布前确认会话、订阅、定时器与连接池条目没有随运行时长的累积泄漏；`-race` 的 3 分钟运行用于确认同一负载在高并发摘流与取消下没有数据竞争。
+- soak 使用进程内 loopback NATS，只验证正确性与资源回收，不代表目标拓扑下带 TLS/跨主机链路的容量或尾延迟。
+- `TestMain` 的 `goleak`、`natstest.CheckClean` 与 `testgate` 仍在 soak 之后兜底。
+
+### 5.2 v0.1.0 发布清单（待确认后执行）
+
+1. 全套本地门禁通过：`gofmt -l .` 无输出、`go vet ./...`、`golangci-lint run ./...` 0 issues、`TestDocumentationConsistency`、`go test -count=1 ./...`、WSL `go test -race ./...`、`CGO_ENABLED=0 GOARCH=386 go vet .`、`TestBenchmarkBudgets` 与六个基准。
+2. 发布前长 soak 通过并更新 5.1 的实测记录（非 race 至少 10 分钟，`-race` 至少 3 分钟；如改动负载或阈值需追加 ADR）。
+3. 复核 `CHANGELOG.md`：把 `[Unreleased]` 定稿为 `## [v0.1.0] - YYYY-MM-DD`，同步比较链接；确认 `README.md` 的状态行不再写“尚未发布”；`docs_test.go` 的规则随格式同步调整（若需要）。
+4. 确认 `go.mod` 的 `go`/`toolchain`、依赖版本与 `LICENSE`、版权头一致；CI 的 `build`/`test`/`lint`/`vuln` 四个 job 在 `main` 上为绿。
+5. 由维护者确认后打带注释的 `v0.1.0` tag 并推送，在 GitHub 创建 Release（说明从 CHANGELOG 摘取）。**打 tag 与发布不在本地门禁或脚本中自动执行。**
+
+## 6. 常见坑
 
 - **CRLF**：仓库在 Windows 上 `core.autocrlf=true`，`gofmt -l` 与 diff 偶尔会受行尾影响；提交前以 `gofmt -l .` 无输出为准。
 - **PowerShell 控制台编码**：默认代码页下控制台可能把中文显示成乱码；读写中文文档统一用 UTF-8 的编辑工具，不要依赖控制台回显判断文件内容。
@@ -123,7 +163,7 @@ protoc --go_out=paths=source_relative:. --go-drpc_out=paths=source_relative:. ec
 - **`go test` 全绿但进程退出码非 0**：先看 `TestMain` 输出（`goleak`/NATS 清理/资源门禁），而不是只看 `ok` 行。
 - **`go.sum`/`go.mod`**：依赖由 `go mod tidy` 维护；升级 `nats.go`/`nats-server` 后需重跑 386 vet、`-race` 与基准预算，并在 `docs/decisions.md` 追加 ADR（若触及版本策略或协议）。
 
-## 6. 提交规范
+## 7. 提交规范
 
 - 提交前用 `git status`、`git diff --cached --stat` 确认文件清单；仓库按功能分块提交（传输、摘流、基准与部署文档等），保持每个提交可独立审阅。
 - 提交信息使用祈使句；发布与打 tag 另行确认，不在本地门禁中自动执行。

@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 开发中（未发布），ADR-001 ~ ADR-016 |
+| 状态 | 开发中（未发布），ADR-001 ~ ADR-017 |
 | 格式 | 每条记录：状态、背景、决策、后果、已否决的备选 |
 | 相关文档 | [protocol.md](protocol.md)、[deployment.md](deployment.md)、[benchmarks.md](benchmarks.md)、[dev-environment.md](dev-environment.md)、[README](../README.md) |
 
@@ -446,3 +446,44 @@
 - 只写部署文档、不为权限表与 leaf 拓扑加测试：无法自动发现文档漂移，尤其是 `QueueSubscribe` 权限失败只走异步通道、leaf 兴趣传播异步这类容易写错的行为。
 - 在默认测试里依赖外部 NATS 集群、真实证书或跨主机网络：破坏“测试只用进程内真实 nats-server、不依赖外部服务”的基线，也引入密钥管理负担；TLS/mTLS 与多主机验证留给部署前环境验证。
 - 新增独立的基准工具或外部依赖：`go test -bench` 与现有 `bench_test.go` 已足够，TCP 基准直接放在同包测试中复用 `benchServeDRPC` 与清理设施。
+
+---
+
+## ADR-017 可运行 echo 示例、分时长 soak 与 v0.1.0 发布门禁
+
+**状态**：采纳。
+
+**背景**：P0–P2 之后库、协议、部署文档、leaf/ACL 测试与基准已就位，但还缺两项发布前工作：
+
+- 示例：README 与 `e2e_test.go` 只有片段和测试，用户无法用一条命令直接体验完整链路；示例如果依赖 `internal/testpb` 或外部 NATS，既不可复制也不适合作为入门入口。
+- 稳定性验证：常规测试都是毫秒到秒级的短用例，无法暴露“每会话泄漏一个 goroutine/定时器/对象”这类随运行时长累积的问题；首个版本发布前需要可重复的 soak 负载与明确的资源判据。
+
+**决策**：
+
+- 新增 `examples/echo` 独立示例包（`package main`）：自带的 `echopb/echo.proto` 与生成的 `echo.pb.go`、`echo_drpc.pb.go` 不依赖 `internal/testpb`，用户可以直接复制为自己的服务模板；`service.go` 实现 Echo（回显、`meta` 元数据、`fail` 返回 `drpcerr` 42、三种流），`main.go`/`demo.go` 实现 `demo`、`server`、`client` 三种模式与 `-url`、`-service` 参数。
+  - `demo`（默认）在进程内启动随机 loopback 端口的 `nats-server`，随后起服务端与客户端演示一元、元数据、`drpcerr`、三种流、`drpcpool` 并发和 `StopAccepting`/`ResumeAccepting`；`-url` 连接外部 NATS；`server`/`client` 分别只跑一侧，`server` 收到 `Ctrl+C`/`SIGTERM` 时先 `StopAccepting` 再退出。
+  - 进程内 NATS 只存在于示例的 demo 模式，生产代码应连接真实 NATS 部署并按 `docs/deployment.md` 配置 TLS、认证与 ACL；示例不含任何凭据或真实地址，默认值只用 `127.0.0.1` 随机端口与 `nats://<host>:4222` 占位符。
+  - `examples/echo/main_test.go` 覆盖完整 demo 输出（含摘流期间 `nats.ErrNoResponders`、已有会话继续可用、恢复后新会话）、非法参数/未知模式，以及 `server`+`client` 分进程模式。示例包随 `go build ./...`、`go vet ./...`、`golangci-lint run ./...` 与 `go test ./...` 一起检查；`examples/echo/README.md` 说明运行方式与重新生成命令。
+- 新增 `soak_test.go` 的 `TestSoak`：
+  - 时长由 `DRPCNATS_SOAK_DURATION` 决定，未设置默认 `3s`（使短 soak 随每次 `go test ./...` 执行），`0` 跳过，可设 `10m` 等用于发布前 soak；并发由 `DRPCNATS_SOAK_WORKERS` 决定，默认 4、范围 1–32。
+  - 每个工作协程每次迭代先用 `Dial` 新建一条会话执行一种操作并关闭（会话 churn），再在 `drpcpool` 连接上执行一种操作（复用、取消后重拨）；9 种操作循环覆盖小/中/大一元（大载荷 320 KiB 超过 soak 监听器与拨号方的 256 KiB 窗口，配合 16 KiB 分片强制 credit 往返）、元数据、客户端流、服务端流、双向流、`drpcerr` 应用错误（并验证会话仍可用）与 20ms 取消（经 `echoServer` 的 `hold` 命令阻塞在 handler 上下文，取消关闭会话并由连接池重拨）。
+  - 单独的摘流协程每约 100ms 周期执行 `StopAccepting`（40ms 窗口）再 `ResumeAccepting`；`soakDial` 仅对 `nats.ErrNoResponders`、`ErrRefused` 与握手超时（包装 `context.DeadlineExceeded`）重试，其余错误立即失败。
+  - 负载开始前记录堆与 goroutine 基线；运行中每隔 `duration/5` 采样一次并记录检查点；结束后取消负载、等待工作协程、关闭连接池与客户端 NATS 连接，再检查 goroutine 数不超过基线 +8、两次 GC 后堆增长不超过 8 MiB，并断言每类操作计数均大于 0。
+  - 阈值只用于捕捉随会话/迭代累积的泄漏，不用于衡量内存上限；soak 使用 loopback 进程内 NATS，不替代目标拓扑下带 TLS/多主机的容量与尾延迟验证。
+- 发布门禁与文档：`docs/dev-environment.md` 记录默认短 soak、发布前加长 soak 的命令（含 PowerShell 与 WSL）、实测结果与 v0.1.0 发布清单；`README.md` 与 `CHANGELOG.md` 同步示例入口、`TestSoak` 说明与 ADR 范围；ADR 状态范围更新为 `ADR-001 ~ ADR-017`。v0.1.0 的 CHANGELOG 定稿、tag 与发布需在 soak 实测通过后另行确认，不在测试或脚本中自动打 tag。
+
+**后果**：
+
+- 用户可以用 `go run ./examples/echo` 在无外部依赖的情况下看到完整能力；示例与测试真正编译并运行，README 不再只引用测试代码。
+- 默认 `go test ./...` 增加约 3 秒（`-race` 下相应变长）；短 soak 的 GC 采样与 3 秒负载使本地全套测试时间增加，但远低于 CI 的 30 分钟测试预算。
+- 长 soak 能暴露会话/订阅/定时器/连接池条目的累积泄漏；若未来修改负载或阈值，应重跑非 race 与 `-race` 的长 soak 并记录新结果。泄漏判据以“回到基线”为目标；改变阈值需要新的 ADR 说明理由。
+- soak 中发现错误时测试立即取消其余工作协程并报告首个错误，资源清理仍通过 defer 执行；`TestMain` 的 `goleak`、`natstest.CheckClean` 与 `testgate` 继续作为最后兜底。
+- 示例的 demo 模式让 `nats-server/v2` 从仅测试依赖变为示例可执行文件也导入的依赖（`go.mod` 中原本已是直接依赖）；只导入库的消费者不受影响，但构建 `./...` 会编译示例与进程内 NATS。
+
+**已否决**：
+
+- 示例直接复用 `internal/testpb`：`internal/` 对外部使用者不可导入，无法作为可复制模板，也不利于把示例当作公开用法。
+- 示例只连接外部 NATS、不提供进程内模式：`go run` 需要用户先准备并配置 NATS，入门成本高；现有依赖已包含 `nats-server/v2`，进程内 loopback 模式成本低且测试可完全离线。
+- 只写一次性 shell 压力脚本、不纳入 `go test`：脚本容易与 API 漂移且 CI 不会执行；`TestSoak` 复用测试基建、清理设施与资源门禁，既能默认短跑也能加长。
+- 把 soak 时长写死为只由 `-short`/构建标签控制：环境变量更直接，默认短跑保证代码路径常被覆盖，`0` 又可按需完全跳过。
+- 用绝对值断言堆/goroutine 上限：不同平台和 `-race` 下基线不同；相对负载前基线的增长判据在 Windows、Linux 与 race 模式下都更稳定。

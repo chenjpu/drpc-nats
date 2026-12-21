@@ -62,6 +62,11 @@ func (s *echoServer) Unary(ctx context.Context, in *testpb.Message) (*testpb.Mes
 		<-ctx.Done()
 		s.waitCanceled <- struct{}{}
 		return nil, ctx.Err()
+	case "hold":
+		// Used by the soak workload, where many handlers may be canceled at
+		// once and therefore cannot share the bounded signal channels above.
+		<-ctx.Done()
+		return nil, ctx.Err()
 	case "meta":
 		md, _ := drpcmetadata.Get(ctx)
 		return &testpb.Message{Data: []byte(md["trace"] + ":" + md["user"])}, nil
