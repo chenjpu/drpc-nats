@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 开发中（未发布），ADR-001 ~ ADR-020 |
+| 状态 | 开发中（未发布），ADR-001 ~ ADR-021 |
 | 格式 | 每条记录：状态、背景、决策、后果、已否决的备选 |
 | 相关文档 | [protocol.md](protocol.md)、[deployment.md](deployment.md)、[benchmarks.md](benchmarks.md)、[dev-environment.md](dev-environment.md)、[README](../README.md) |
 
@@ -624,3 +624,40 @@
 - 握手超时/取消时由客户端向服务端补发 `FIN` 以立即回收未 `Accept` 的服务端会话：服务端收到 `FIN` 会停止空闲/心跳定时器，未被 `Accept` 的会话反而会永久滞留，且客户端未收到 `ACCEPT` 时无法确认服务端是否已建立会话。
 - 在 `nc.Close()` 的 listener 关闭路径仍逐个 `Close` 会话发送 `FIN`：连接已死，发布必然失败并经 `WithErrorHandler` 产生噪音；直接以 `ErrClosed` 失败会话。
 - 订阅关闭事件由 `Unsubscribe` 回调触发时自动重连或重建 listener：`StopAccepting` 的主动退订不应触发；意外关闭由部署侧重建连接与 listener，库不隐式重建。
+
+---
+
+## ADR-021 故障注入测试：精确注入慢消费者、握手放弃、协议违规、连接丢失与 leaf 链路断开，并断言资源回收
+
+**状态**：采纳（仅新增测试与文档，不改变生产代码、线协议、公开 API 或默认参数；不引入生产故障注入开关）。
+
+**背景**：ADR-020 修复了异常终止下的资源回收，但原有测试分散在 `protocol_test.go`、`lifecycle_test.go`、`lifecycle_internal_test.go`、`security_internal_test.go`、`leaf_test.go` 与 `e2e_test.go`，且多数只断言终态错误，未在每个故障后统一核对会话状态、订阅数、缓冲、listener 名额与共享 NATS 连接的可用性。需要一组专门的故障注入测试，以脚本化对端或精确的订阅/连接状态制造故障，验证资源确实被回收，而不是依赖不确定的洪泛丢帧。生产代码不增加故障注入开关或测试后门。
+
+**决策**：
+
+1. **白盒精确注入（`fault_internal_test.go`）**：
+   - `TestSlowConsumerSessionSubscription`（data/control 两个子用例）：对会话订阅 `SetPendingLimits(1, 1<<20)` 并短暂持有会话锁让首个回调停滞，再发布第二条消息触发 `nats.go` 的 `SubscriptionSlowConsumer`。断言会话以 `ErrSlowConsumer` 失败并仅上报一次，`Read` 返回同一错误，订阅、定时器、收发缓冲与接收队列全部释放，服务端 `NumSubscriptions()` 回落到仅 open=1，listener 名额释放且同一 listener 可接受新会话并完成往返。
+   - `TestSlowConsumerOpenSubscriptionShutsDownListener`：对 listener 的 open 订阅注入慢消费者（持有 listener 锁后发送两个合法 `OPEN`）。断言 listener 自动关闭、`Accept` 返回 `net.ErrClosed`、`StopAccepting`/`ResumeAccepting` 返回 `ErrClosed`、已有会话被优雅 `Close` 使客户端读到 `io.EOF`（`FIN`），且 open 与会话订阅全部释放。
+   - `TestProtocolViolationReleasesSessionResources`：在服务端会话已排队未读数据后注入序号缺口，断言 `ErrProtocol` 仅上报一次、接收队列/缓冲/订阅/定时器释放、listener 名额回收，新会话可用。
+   - `TestClientProtocolViolationReleasesSubscriptions`：向客户端会话注入非法控制帧，断言客户端以 `ErrProtocol` 失败并释放两个回复订阅与缓冲，共享 `*nats.Conn` 仍可建立新会话。
+2. **黑盒故障场景（`fault_test.go`）**：
+   - `TestAbandonedHandshakeSessionReapedByServerIdleTimeout`：伪造合法 `OPEN` 后消失且不 `Accept`，断言服务端会话按空闲超时回收、上报 `ErrIdleTimeout`、订阅数回落到 1、从 `acceptQ` 移除（`Accept` 不会返回死会话）、`WithMaxSessions(1)` 名额释放且新会话可用。
+   - `TestDialHandshakeFailureReleasesClientSubscriptions`：脚本化对端吞掉 `OPEN`，覆盖握手超时与调用方 context 到期；断言客户端回复订阅清零，迟到的 `ACCEPT` 无订阅者接收且不会复活资源。
+   - `TestDRPCServerNATSConnectionLossMidRPC`：drpc 一元 handler 阻塞期间关闭服务端 NATS 连接，断言 handler context 被取消、调用方通过空闲超时及时失败而非永久挂起、listener 自动关闭且 `drpcserver.Serve` 返回、客户端回复订阅释放。
+   - `TestDRPCPoolRedialsAfterCanceledCall`：通过 `drpcpool` 发起会被取消的一元调用，断言 drpc 拆除旧会话后连接池重新拨号（拨号计数为 2）并完成下一次调用；`pool.Close()` 后两端订阅回落（服务端仅剩 open=1，客户端为 0）。
+   - `TestLeafLinkLossReapsSessionsAndClosesListener`：关闭 leaf `nats-server` 切断 hub+leaf 链路，断言 leaf 侧 listener 自动关闭、会话以 `ErrClosed` 失败，hub 侧客户端无 `FIN` 时按空闲超时以 `ErrIdleTimeout` 回收并释放订阅，且摘流后的 `Dial` 得到 `nats.ErrNoResponders`。
+3. **通用断言**：每个用例都核对终态错误类型、`WithErrorHandler` 上报（相关路径）、`nats.Conn.NumSubscriptions()` 回落、`WithMaxSessions` 名额释放或 listener 关闭语义；`TestMain` 的 `goleak`、`natstest.CheckClean` 与 `internal/testgate` 继续在包级兜底 goroutine、进程内 NATS server、堆与描述符泄露。测试使用进程内 `nats-server` 与 20ms/120ms 的心跳/空闲超时加速默认 20s/60s 机制，不依赖外部环境。
+4. **文档同步**：更新 `docs/deployment.md` §8.1 回归覆盖与 §9 测试覆盖说明、`README.md` 测试与门禁、`CHANGELOG.md` `[Unreleased]`；ADR 状态范围更新为 `ADR-001 ~ ADR-021`。
+
+**后果**：
+
+- 资源回收从“单个异常路径有测试”提升为“每类故障后统一核对订阅、缓冲、名额与连接可用性”，后续改动若遗漏清理会被专门用例捕获。
+- 白盒慢消费者用例依赖 `nats.go` 的 `SetPendingLimits` 与 `Dropped` 行为，升级 `nats.go` 时若该行为变化需要同步调整；慢消费者是真实 `nats.go` 事件，不是伪造状态。
+- 故障注入测试仍在进程内 NATS 上运行，不覆盖真实跨主机网络、TLS/mTLS、多跳 leaf 或长时间稳定性；这些仍由部署前验证与长 soak 承担。
+- 不增加生产代码分支或故障注入开关，发布产物不携带测试逻辑。
+
+**已否决**：
+
+- 在 `session`/`listener` 中加入可导出的故障注入钩子或构建标签开关：污染公开 API 与生产代码路径，且测试应验证真实 `nats.go` 与 NATS 行为。
+- 用大量消息洪泛触发慢消费者或丢帧：结果取决于调度与缓冲大小，不稳定且无法精确断言终态。
+- 只用错误断言、不检查订阅与缓冲释放：无法证明异常路径真正回收资源，ADR-020 的修复缺少回归保护。

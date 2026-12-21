@@ -1,6 +1,6 @@
 # 部署指南
 
-本文说明如何把基于 `drpc-nats` 的服务部署到 NATS 上：拓扑选择（含私有云/混合云）、优雅摘流与 readiness、NATS subject 权限最小集、账号与租户隔离、TLS/认证、限额，以及部署层面的非目标、故障处理与异常终止回收边界（§8.1）。线协议细节见 [protocol.md](protocol.md)，相关决策见 [decisions.md](decisions.md) 的 ADR-016 与 ADR-020。
+本文说明如何把基于 `drpc-nats` 的服务部署到 NATS 上：拓扑选择（含私有云/混合云）、优雅摘流与 readiness、NATS subject 权限最小集、账号与租户隔离、TLS/认证、限额，以及部署层面的非目标、故障处理与异常终止回收边界（§8.1）。线协议细节见 [protocol.md](protocol.md)，相关决策见 [decisions.md](decisions.md) 的 ADR-016 与 ADR-021。
 
 本文不包含任何凭据、真实地址或证书；示例中的 `<...>` 为占位符，`hub.example.com` 属于文档保留域名。
 
@@ -274,7 +274,7 @@ resume := func() {
   - NATS `MaxReconnects=-1` 且 NATS server 长时间不可达时，连接停留在 `RECONNECTING`：会话已全部失败，但 listener 不会自动关闭（它等待重连以继续服务）。需要上界时设置有界的 `MaxReconnects`（耗尽后连接进入 `CLOSED`，listener 自动关闭），或由 supervisor 主动关闭。
   - core NATS 只保证 at-most-once：重连/NATS 重启期间丢失的帧无法恢复，`drpc-nats` 选择立即失败会话而不是续传；已取消/失败调用是否可重试由调用方按业务幂等性决定。
   - 自动关闭后的 `Listener` 不能恢复（`StopAccepting`/`ResumeAccepting` 返回 `ErrClosed`，`Accept` 返回 `net.ErrClosed`）；必须重新 `Listen`。
-- **回归覆盖**：`TestClientProcessCrashReapsServerSession` 用真实子进程（`Kill()`）验证服务端在无 `FIN` 时按空闲超时回收会话、释放 `WithMaxSessions` 名额并取消数据/控制订阅（测试用 20ms/120ms 心跳/空闲加速，机制同默认 20s/60s）；`TestVanishedServerReapedByClientIdleTimeout`、`TestNATSDisconnectFailsSessionsAndClosesListener`、`TestNATSDrainFailsSessionsAndClosesListener`、`TestNATSConnectionCloseFailsSessions` 覆盖 NATS 连接断开/关闭/排空；`TestListenerSurvivesNATSReconnectAfterServerRestart` 覆盖 NATS server 重启与重连；`TestControlSubscriptionCloseFailsSession` 与 `TestOpenSubscriptionCloseShutsDownListener` 覆盖会话控制订阅与 listener open 订阅的 watcher。
+- **回归覆盖**：`TestClientProcessCrashReapsServerSession` 用真实子进程（`Kill()`）验证服务端在无 `FIN` 时按空闲超时回收会话、释放 `WithMaxSessions` 名额并取消数据/控制订阅（测试用 20ms/120ms 心跳/空闲加速，机制同默认 20s/60s）；`TestVanishedServerReapedByClientIdleTimeout`、`TestNATSDisconnectFailsSessionsAndClosesListener`、`TestNATSDrainFailsSessionsAndClosesListener`、`TestNATSConnectionCloseFailsSessions` 覆盖 NATS 连接断开/关闭/排空；`TestListenerSurvivesNATSReconnectAfterServerRestart` 覆盖 NATS server 重启与重连；`TestControlSubscriptionCloseFailsSession` 与 `TestOpenSubscriptionCloseShutsDownListener` 覆盖会话控制订阅与 listener open 订阅的 watcher。故障注入测试进一步在每类故障后核对资源回收（ADR-021）：`TestSlowConsumerSessionSubscription`、`TestSlowConsumerOpenSubscriptionShutsDownListener`、`TestProtocolViolationReleasesSessionResources`、`TestClientProtocolViolationReleasesSubscriptions`（白盒精确注入慢消费者与协议违规）；`TestAbandonedHandshakeSessionReapedByServerIdleTimeout`、`TestDialHandshakeFailureReleasesClientSubscriptions`、`TestDRPCServerNATSConnectionLossMidRPC`、`TestDRPCPoolRedialsAfterCanceledCall`、`TestLeafLinkLossReapsSessionsAndClosesListener`（黑盒握手放弃、握手失败、RPC 在途连接丢失、取消后连接池重建、leaf 链路断开）。
 
 ## 9. 部署层面的非目标与限制
 
@@ -285,4 +285,4 @@ resume := func() {
 - `StopAccepting`/`ResumeAccepting` 只是摘流原语，不自动感知业务健康、不主动迁移已有会话；readiness 探针、排空等待与进程退出顺序由部署方编排。
 - `drpc-nats` 不提供 TLS、认证或密钥管理，全部依赖 NATS 部署；`sid` 不是认证机制。
 - 不提供强制终止 handler goroutine 或跨进程清理：进程崩溃后本进程资源由操作系统回收，对端会话依赖 NATS 连接状态变化（`ErrClosed`）或默认 60s 心跳/空闲超时（`ErrIdleTimeout`）回收；关闭存活检测、收到对端 `FIN` 后不本地关闭、握手阶段被放弃且服务端未 `Accept` 的会话存在保留到本地关闭的残余边界，详见 §8.1 与 [protocol.md](protocol.md) §9。
-- 进程内测试覆盖协议、摘流、leaf node 拓扑、subject ACL 与异常终止回收（含真实子进程 `Kill()`、NATS server 关闭/重启、NATS 连接关闭/排空与订阅 watcher；`go test ./...`），但不覆盖真实跨主机网络、TLS/mTLS、多跳 leaf 或容量上限；上线前请在目标拓扑做连通性与容量验证。
+- 进程内测试覆盖协议、摘流、leaf node 拓扑、subject ACL 与异常终止回收（含真实子进程 `Kill()`、NATS server 关闭/重启、NATS 连接关闭/排空与订阅 watcher、慢消费者与协议违规精确注入、握手放弃/失败、RPC 在途服务端连接丢失、取消后连接池重建与 leaf 链路断开；`go test ./...`），但不覆盖真实跨主机网络、TLS/mTLS、多跳 leaf 或容量上限；上线前请在目标拓扑做连通性与容量验证。
