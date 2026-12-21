@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 开发中（未发布），ADR-001 ~ ADR-019 |
+| 状态 | 开发中（未发布），ADR-001 ~ ADR-020 |
 | 格式 | 每条记录：状态、背景、决策、后果、已否决的备选 |
 | 相关文档 | [protocol.md](protocol.md)、[deployment.md](deployment.md)、[benchmarks.md](benchmarks.md)、[dev-environment.md](dev-environment.md)、[README](../README.md) |
 
@@ -589,3 +589,38 @@
 - `sid` 随机源失败时 panic：`Dial` 已有 error 返回路径，panic 只会让可返回的错误变成进程崩溃。
 - 在 nightly 里照搬三节点 docker cluster 与 WAN 延迟代理 job：本仓库没有对应测试，空跑只会制造虚假覆盖；等有跨节点用例再补。
 - 池化帧/编解码缓冲：单帧最大 16 MiB，池化带来的保留与复杂度超过其收益。
+
+---
+
+## ADR-020 异常终止下的资源回收：双订阅与连接状态监听、listener 自动关闭、重连即失败
+
+**状态**：采纳（补充 ADR-007 的会话 watcher 范围与 ADR-015 的 listener 生命周期；不改变线协议版本、公开 API 与默认参数）。
+
+**背景**：功能与安全门禁完成后，排查客户端、服务端与 `nats-server` 异常（含进程崩溃/被 `kill`、NATS 断线重连/关闭/排空、订阅意外关闭/慢消费者）下的资源泄露。逐项核对 `nats.go` v1.56.0 源码后确认：
+
+- 会话 `watch` 只监听 dataSub 的 `SubscriptionClosed`/`SubscriptionSlowConsumer` 与连接 `CLOSED`，未监听 ctrlSub 与 `DISCONNECTED`/`RECONNECTING`。控制订阅丢失会静默停滞；NATS 短暂断线重连时丢失的 DATA/FIN/CREDIT 无法补齐，但两端心跳/PONG 仍会刷新空闲定时器，形成“连接活着但流停滞”的僵尸会话。
+- `nc.close` 不向订阅监听者发送 `SubscriptionClosed`，只有连接 watcher 才能覆盖 `nc.Close()`；`nc.Drain()` 则先排空订阅再关闭连接。
+- listener 不监听 open 订阅或连接关闭：`nc.Close()`/`Drain()` 之后 `Accept` 永远阻塞，`StopAccepting`/`ResumeAccepting` 语义失真。
+- 对端进程被 `kill` 时，崩溃进程自身的资源由 OS 回收；存活端依赖默认心跳/空闲超时或 NATS 连接状态回收。关闭存活检测、未 `Accept` 的握手会话等场景存在残余边界，需要文档明确。
+
+**决策**：
+
+1. **会话 watcher 覆盖双订阅与连接失联**：`watch()` 同时注册 dataSub、ctrlSub 的 `StatusChanged(SubscriptionClosed, SubscriptionSlowConsumer)` 与 `nc.StatusChanged(DISCONNECTED, RECONNECTING, CLOSED)`；任一订阅关闭→`ErrClosed`、慢消费者→`ErrSlowConsumer`；任一断连/重连/关闭状态→`ErrClosed`（nats.go 不向订阅监听者通知连接关闭，必须单独监听连接）。watcher 退出时用 `RemoveStatusListener` 注销连接监听。失败不发送 FIN，对端由自身空闲超时或 NATS 连接状态发现。
+2. **listener watcher 与自动关闭**：`openSubscription` 保存 open 订阅及 watcher 的 `stop`/`done` 信号。`watchOpen` 在 open 订阅意外 `SubscriptionClosed` 或 `SubscriptionSlowConsumer` 时关闭 listener；`watchConn` 在借用连接 `DISCONNECTED`/`CLOSED`（含 `Drain`）时关闭 listener。关闭逻辑统一为 `beginShutdown`：只有一个调用者能置 `closed` 并执行收尾，其他调用者（包括 `Close`）等待 `shutdownDone`；`Accept` 被唤醒返回 `net.ErrClosed`，open 订阅被取消，`StopAccepting`/`ResumeAccepting` 返回 `ErrClosed`。连接已死或排空时以 `ErrClosed` 失败已有会话（不再向死连接发布 `FIN`）；仅 open 订阅慢消费者而连接健康时优雅 `Close` 会话（发送 `FIN`）。`StopAccepting` 在 `Unsubscribe` 前先关闭 `o.stop` 并等待 watcher 退出，因此主动退订产生的 `SubscriptionClosed` 不会误触发自动关闭。
+3. **重连语义**：`RECONNECTING` 不关闭 listener（open 订阅无在途状态，`nats.go` 重连后自动重发，新 `Dial` 可继续）；但已有会话必须在 `RECONNECTING` 时立即失败并取消订阅，不保留、不续传，避免僵尸会话，也停止心跳/发布在断线期间继续累积。
+4. **Dial 握手竞态**：flush reply 订阅后若 watcher 已把会话失败（例如连接在握手期间断线），不再发布 `OPEN`，直接 `terminate` 并返回该失败。
+5. **验证与文档**：新增 `TestClientProcessCrashReapsServerSession`（真实子进程 `Kill()` 后验证空闲超时回收会话、释放 `WithMaxSessions` 名额、订阅数回到仅 open=1）、`TestVanishedServerReapedByClientIdleTimeout`、`TestNATSDisconnectFailsSessionsAndClosesListener`、`TestListenerSurvivesNATSReconnectAfterServerRestart`（同端口重启 NATS server，旧会话失败，listener 与重连后的新会话可用）、`TestNATSDrainFailsSessionsAndClosesListener`，以及白盒 `TestControlSubscriptionCloseFailsSession`、`TestOpenSubscriptionCloseShutsDownListener`。文档新增 `docs/deployment.md` §8.1（异常终止标准用法与残余边界），更新 `docs/protocol.md` §6/§7/§9、`README.md`、`SECURITY.md`、`CHANGELOG.md`；ADR 状态范围更新为 `ADR-001 ~ ADR-020`。
+
+**后果**：
+
+- NATS 瞬间抖动（触发 `RECONNECTING`）也会使该连接上全部 drpc 会话失败并触发 `ErrClosed` 回调；这是 core NATS at-most-once 下避免僵尸会话的必然代价，上层通过重试与 `drpcpool` 重建。
+- listener 的生命周期现在与借用 NATS 连接、open 订阅绑定：连接永久关闭后 `Accept` 不再永久阻塞；supervisor 重建连接与 listener 即可恢复。无限重连（`MaxReconnects=-1`）期间 listener 保持打开等待重连，需要上界时由部署侧设置有界重连或主动关闭。
+- 残余边界（存活检测关闭、收到 FIN 后不本地关闭、握手被放弃且服务端未 `Accept`、无限重连等待）写入部署文档 §8.1 与 `SECURITY.md`；进程被强杀无法执行本进程清理，只能依赖 OS 回收与对端检测。
+
+**已否决**：
+
+- 在 `RECONNECTING` 后保留会话并续传：core NATS 不重传，断线期间丢失的帧无法补齐；补序号/重传协议会改变线协议且超出非目标。
+- 把 `DRAINING_SUBS`/`DRAINING_PUBS` 也映射为会话立即失败：`Drain` 的语义是排空在途消息，现有订阅关闭/连接关闭事件已足以在排空结束时收尾。
+- 握手超时/取消时由客户端向服务端补发 `FIN` 以立即回收未 `Accept` 的服务端会话：服务端收到 `FIN` 会停止空闲/心跳定时器，未被 `Accept` 的会话反而会永久滞留，且客户端未收到 `ACCEPT` 时无法确认服务端是否已建立会话。
+- 在 `nc.Close()` 的 listener 关闭路径仍逐个 `Close` 会话发送 `FIN`：连接已死，发布必然失败并经 `WithErrorHandler` 产生噪音；直接以 `ErrClosed` 失败会话。
+- 订阅关闭事件由 `Unsubscribe` 回调触发时自动重连或重建 listener：`StopAccepting` 的主动退订不应触发；意外关闭由部署侧重建连接与 listener，库不隐式重建。

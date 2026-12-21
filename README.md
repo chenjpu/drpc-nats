@@ -115,13 +115,13 @@ func Listen(nc *nats.Conn, service string, opts ...Option) (Listener, error)
 func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (net.Conn, error)
 ```
 
-`Listen` 返回的 `Listener` 的 `Accept` 返回 `net.Conn`；`Close` 幂等，取消订阅 open subject，并关闭该 listener 已创建的全部会话（包括已接受和尚未接受的），但不会关闭借用的 `*nats.Conn`。
+`Listen` 返回的 `Listener` 的 `Accept` 返回 `net.Conn`；`Close` 幂等，取消订阅 open subject，并关闭该 listener 已创建的全部会话（包括已接受和尚未接受的），但不会关闭借用的 `*nats.Conn`。当借用的 NATS 连接永久关闭/断开（`DISCONNECTED`/`CLOSED`，含 `nc.Drain()`）或 open 订阅意外关闭/成为慢消费者时，listener 会自动关闭：`Accept` 返回 `net.ErrClosed`，其上会话被失败（连接已死时，`ErrClosed`）或优雅关闭（仅 open 订阅慢消费者时）；`RECONNECTING` 不关闭 listener（旧会话立即以 `ErrClosed` 失败，重连后继续接受新会话）。自动关闭后 `StopAccepting`/`ResumeAccepting` 返回 `ErrClosed`，需要时重新 `Listen`。
 
 摘流与恢复（ADR-015）：
 
 - `StopAccepting` 幂等：取消 open subject 的 queue group 订阅并 `Flush`，返回后 NATS 不再把新 `OPEN` 路由到本 listener。同服务同组的其他 listener 照常接单；没有其他 listener 时，新 `Dial` 返回包装 `nats.ErrNoResponders` 的错误。它**不关闭已有会话**，包括已建立但尚未被 `Accept` 取走的会话；若某条 `OPEN` 在摘流发生时已经投递到本 listener，则回 `REFUSE busy`（原因 `listener is not accepting sessions`）。
 - `ResumeAccepting` 幂等：以原 queue group 重新订阅 open subject 并等待订阅生效；之后新 `Dial` 重新有机会落到本 listener。
-- `Close` 之后调用 `StopAccepting` 或 `ResumeAccepting` 返回包装 `net.ErrClosed` 的 `ErrClosed`；在摘流状态下直接 `Close` 仍会关闭全部会话。已有会话不会迁移到其他 listener；要交给其他实例需由客户端重新 `Dial`（`drpcpool` 会跳过已关闭的连接）。
+- `Close` 之后（或 listener 自动关闭之后）调用 `StopAccepting` 或 `ResumeAccepting` 返回包装 `net.ErrClosed` 的 `ErrClosed`；在摘流状态下直接 `Close` 仍会关闭全部会话。已有会话不会迁移到其他 listener；要交给其他实例需由客户端重新 `Dial`（`drpcpool` 会跳过已关闭的连接）。
 
 `Dial` 返回的 `net.Conn` 完整支持 `Read`/`Write`/`Close` 与三个 deadline 方法，`Close` 幂等且不影响共享的 `*nats.Conn`。
 
@@ -158,14 +158,15 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 - **基于 credit 的字节级流控**：发送方的初始 credit 为 0，只由接收方的 `CREDIT` 帧增长；接收方保证未读缓冲不超过自己宣告的窗口，应用 `Read` 消费数据后按 `max(W/4, 1)` 字节批量归还 credit（低于阈值的小读取不逐次发控制帧；`credit + consumed + 未读缓冲 = W` 的不变量保证发送方不会因此停顿）。`CREDIT` 使发送方 credit 超过 1 GiB，或对端发送超过窗口的数据，都是协议错误。
 - **写合并与零拷贝接收**：`Write` 把字节追加进会话复用的待发布缓冲，填满协商分片（`chunk_eff`）即发布为一条 DATA 帧；小于 1 KiB 的单独写入同步发布以保持请求/响应延迟，较大写入（或缓冲已有数据时）会与后续写入合并，由填满分片、`Read` 阻塞前刷新、100 µs 定时器或 `Close` 兜底发布。因此 `Write` 返回时数据可能仍在待发布缓冲中，异步刷新发现的发布失败经 `WithErrorHandler` 与后续 `Read`/`Write` 报告。接收端直接按到达顺序持有 NATS 消息负载切片，`Read` 时拷出、读完即释放，不再把负载二次复制进会话缓冲。
 - **半关闭与排空**：本地 `Close` 会先发布仍在待发布缓冲中的字节并等待已进入 `Write` 的分片按序发出，再发送 `FIN`，随后释放订阅与定时器；收到对端 `FIN` 后已缓冲的数据仍可读完，之后 `Read` 返回 `io.EOF`，再 `Write` 返回 `ErrClosed`。
-- **失败即整条会话**：首个失败生效（本地已正常关闭除外），阻塞中的 `Read`/`Write` 被唤醒并返回该错误，随后以同样错误经由 `WithErrorHandler` 报告一次。NATS 连接关闭/排空、订阅关闭映射为 `ErrClosed`，NATS 判定订阅为慢消费者（开始丢消息）映射为 `ErrSlowConsumer`。
+- **失败即整条会话**：首个失败生效（本地已正常关闭除外），阻塞中的 `Read`/`Write` 被唤醒并返回该错误，随后以同样错误经由 `WithErrorHandler` 报告一次。NATS 连接进入 `DISCONNECTED`/`RECONNECTING`/`CLOSED` 或排空、数据或控制订阅任一个被关闭映射为 `ErrClosed`；任一订阅被 NATS 判定为慢消费者（开始丢消息）映射为 `ErrSlowConsumer`。`RECONNECTING` 时立即失败会话而不是等待丢帧后的序号错误或空闲超时，因为断线期间丢失的帧无法补齐，心跳会掩盖停滞（见 ADR-020）。
+- **异常终止与资源回收**：本端会话在本地 `Close`、失败、NATS 连接状态变化、订阅关闭或 listener 关闭时释放定时器、订阅、缓冲与 watcher；本端进程崩溃时内存、goroutine、定时器与 NATS 连接由操作系统回收，NATS 删除该客户端的订阅，对端依靠 NATS 连接状态或默认 20s/60s 心跳/空闲超时回收。listener 随 NATS 连接永久关闭（或 open 订阅丢失）自动关闭。心跳与空闲超时同为 0、收到对端 `FIN` 后不本地关闭、或握手阶段被放弃且服务端未 `Accept` 的会话存在保留到本地关闭的残余边界，标准用法见 [`docs/deployment.md`](docs/deployment.md) §8.1。
 - **服务端会话粘性**：一个会话从建立到结束只属于接收 `OPEN` 的那个 listener。多个 listener 使用相同服务名与 queue group 时，NATS 会把不同的 `OPEN` 随机分摊给它们；这是无状态的分摊，不是同一会话的迁移，也不提供最少连接或加权策略。`StopAccepting` 只把 listener 移出 queue group，不影响已有会话。
 - **并发模型**：drpc 每个 `drpc.Conn` 同时只跑一个调用或流；并发 RPC 用 `drpcpool`，每次 `Dial` 建立一个独立会话，彼此互不阻塞。
 
 ## 非目标与限制
 
 - **不与 TCP drpc 或其他 drpc 传输互通**；两端都必须使用 drpc-nats。
-- **不支持跨断线续传、重传、漫游或会话迁移**。NATS 连接断开会话即失败；要重试请在上层重新 `Dial` 并发起 RPC。
+- **不支持跨断线续传、重传、漫游或会话迁移**。NATS 连接断开/进入重连时两端已有会话立即以 `ErrClosed` 失败（不等待丢帧后的协议错误）；listener 在重连完成后继续接受新 `Dial`，旧连接不可复用。要重试请在上层重新 `Dial` 并发起 RPC。
 - **不提供 exactly-once / 持久化**：完全依赖 core NATS 的 at-most-once 投递；不使用 JetStream。
 - **不做每条 RPC 独立 subject 路由**：会话内所有 drpc 帧都走固定的数据/控制 subject，因此 NATS 在这里是字节管道，不能按 RPC 方法做 subject 级 ACL 或按方法负载均衡。若需要这些能力，应另做“每 RPC 一 subject”的传输（见 ADR-001）。
 - **没有内建加密与对端认证**：TLS、账号与 subject 权限由 NATS 部署提供。任何能向会话 subject 发布消息的客户端都能注入帧，请用 NATS 权限把服务前缀/账号隔离开；会话 ID 使用 128 位随机数，且 listener 只向由 `sid` 派生出的 `s2c` subject 回复，避免被当作反射放大器。
@@ -206,7 +207,7 @@ go test -run '^$' -fuzz '^FuzzParseHandshakeReply$' -fuzztime 5s .
 go test -run '^$' -fuzz '^FuzzParseCredit$' -fuzztime 5s .
 ```
 
-- 测试在进程内启动真实 `nats-server`（`internal/natstest`），不依赖外部服务；除传输/摘流/端到端外，还覆盖 hub+leaf 的 leaf node 拓扑（`leaf_test.go`）与最小权限/越权拒绝/租户前缀隔离（`acl_test.go`）。
+- 测试在进程内启动真实 `nats-server`（`internal/natstest`），不依赖外部服务；除传输/摘流/端到端外，还覆盖 hub+leaf 的 leaf node 拓扑（`leaf_test.go`）、最小权限/越权拒绝/租户前缀隔离（`acl_test.go`），以及异常终止后的资源回收（`lifecycle_test.go`、`lifecycle_internal_test.go`、`security_internal_test.go`）：真实子进程 `Kill()` 验证服务端按空闲超时回收会话、释放 `WithMaxSessions` 名额并取消订阅；NATS 连接关闭/排空、NATS server 关闭与同端口重启；数据/控制/open 订阅意外关闭时会话与 listener 的收尾；`terminate` 释放发送与接收缓冲；`TestMain` 的 `goleak` 与资源门禁兜底。
 - TCP 对照基准（`BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`）与 NATS 基准成对运行；优化前后对比、调参扫描与 caveat 见 [`docs/benchmarks.md`](docs/benchmarks.md)（ADR-016、ADR-018）。
 - `TestMain` 在所有测试结束后运行 `goleak`、NATS 服务端清理检查与 `internal/testgate` 资源门禁（goroutine、堆、描述符）。
 - `TestSoak`（`soak_test.go`）默认跑 3 秒短 soak：并发工作协程交替新建/关闭会话与复用 `drpcpool`，循环执行一元（含跨窗口大载荷）、元数据、三种流、`drpcerr` 错误与取消，同时摘流器反复 `StopAccepting`/`ResumeAccepting`；结束后按基线检查 goroutine 与堆增长。`DRPCNATS_SOAK_DURATION` 调整时长（`0` 跳过），`DRPCNATS_SOAK_WORKERS` 调整并发（默认 4，范围 1–32）。实测与发布前长时间 soak 记录见 [`docs/dev-environment.md`](docs/dev-environment.md)。
@@ -226,7 +227,7 @@ protoc --go_out=paths=source_relative:. --go-drpc_out=paths=source_relative:. ec
 
 - [`SECURITY.md`](SECURITY.md)：安全策略（支持范围、私密报告渠道、已知边界、供应链）。
 - [`docs/protocol.md`](docs/protocol.md)：线协议规范（subject、帧格式、握手、流控、生命周期、失败模型、限制）。
-- [`docs/deployment.md`](docs/deployment.md)：部署指南（同集群与私有云/混合云拓扑、leaf node、readiness 与摘流、NATS ACL、账号/租户隔离、TLS/认证、限额、故障处理）。
+- [`docs/deployment.md`](docs/deployment.md)：部署指南（同集群与私有云/混合云拓扑、leaf node、readiness 与摘流、NATS ACL、账号/租户隔离、TLS/认证、限额、故障处理、§8.1 异常终止与标准用法/残余边界）。
 - [`docs/benchmarks.md`](docs/benchmarks.md)：drpc-nats 与 loopback TCP 对照基准的方法、优化前后实测、分片/窗口调参扫描、裸 NATS 上限与 caveat。
 - [`docs/decisions.md`](docs/decisions.md)：架构决策记录（ADR-001 起，只追加）。
 - [`docs/dev-environment.md`](docs/dev-environment.md)：本地工具链、提交前门禁、基准基线、soak 与发布前检查。

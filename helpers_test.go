@@ -16,6 +16,7 @@ package drpcnats_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -165,6 +166,16 @@ func (s *errorSink) snapshot() []error {
 	out := make([]error, len(s.errs))
 	copy(out, s.errs)
 	return out
+}
+
+// hasError reports whether errs contains a match for target under errors.Is.
+func hasError(errs []error, target error) bool {
+	for _, err := range errs {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // handler returns the sink's callback.

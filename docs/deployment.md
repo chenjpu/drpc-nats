@@ -1,6 +1,6 @@
 # 部署指南
 
-本文说明如何把基于 `drpc-nats` 的服务部署到 NATS 上：拓扑选择（含私有云/混合云）、优雅摘流与 readiness、NATS subject 权限最小集、账号与租户隔离、TLS/认证、限额，以及部署层面的非目标与故障处理。线协议细节见 [protocol.md](protocol.md)，相关决策见 [decisions.md](decisions.md) 的 ADR-016。
+本文说明如何把基于 `drpc-nats` 的服务部署到 NATS 上：拓扑选择（含私有云/混合云）、优雅摘流与 readiness、NATS subject 权限最小集、账号与租户隔离、TLS/认证、限额，以及部署层面的非目标、故障处理与异常终止回收边界（§8.1）。线协议细节见 [protocol.md](protocol.md)，相关决策见 [decisions.md](decisions.md) 的 ADR-016 与 ADR-020。
 
 本文不包含任何凭据、真实地址或证书；示例中的 `<...>` 为占位符，`hub.example.com` 属于文档保留域名。
 
@@ -34,7 +34,7 @@
 
 - 适合：进程数量少、已有 NATS 网关与账号体系、不希望多维护一个组件。
 - listener 与 client 哪一侧在私有云内都可以，取决于服务提供方在哪边。
-- 注意：每个进程各自维持到 NATS 的连接；NATS 连接断开/重连时已有 drpc 会话不保证存活（见 §8）。
+- 注意：每个进程各自维持到 NATS 的连接；NATS 连接断开/重连时（如 NATS server 重启或网络分区）已有 drpc 会话立即以 `ErrClosed` 失败且不续传，listener 在重连后继续接受新会话，客户端需重新 `Dial`（见 §8）
 
 #### 方案 B：私有云内 leaf node（多进程/多服务共享出口时推荐）
 
@@ -114,6 +114,7 @@ leafnodes {
 - `ResumeAccepting` 幂等：以原 queue group 重新订阅并等待生效，之后新 `Dial` 重新有机会落到本实例。
 - `Close`（或取消 `drpcserver.Serve` 的 `ctx`）仍会关闭全部会话；`Listener` 不提供“等待全部会话自然结束”的方法，排空等待由应用或编排系统的 grace period 决定。
 - 经 leaf node 部署时，取消订阅的兴趣撤销传播到 hub 是异步的。摘流后的短时间内，hub 侧 `Dial` 仍可能被路由到正在摘流的 leaf listener，得到 `REFUSE busy`，或落入手握超时。客户端应把 `ErrRefused`（busy）、`nats.ErrNoResponders` 与握手超时视为可重试错误，并做有上限的退避重试。
+- **自动关闭**：借用 NATS 连接永久关闭/断开（`DISCONNECTED`/`CLOSED`，含 `nc.Drain()`），或 open 订阅意外关闭/成为慢消费者时，listener 会自动进入关闭状态：`Accept` 返回 `net.ErrClosed`，已有会话被失败（连接已死时）或优雅关闭（仅 open 订阅慢消费者时），`StopAccepting`/`ResumeAccepting` 返回 `ErrClosed`。此时 readiness 应转为不就绪，由 supervisor 重建 NATS 连接与 listener；仅是 `RECONNECTING` 时 listener 不关闭，重连后继续接单，但旧会话已失败（见 §8.1）。
 
 ### 3.1 推荐的 readiness + 下线顺序
 
@@ -239,16 +240,41 @@ resume := func() {
 - NATS server 的 `max_payload` 若小于配置的分片大小，握手后分片会缩小，消息数与开销随之上升；默认 `max_payload` 为 1 MiB，高于默认 64 KiB 分片，一般无需调整。
 - 高吞吐或大窗口场景要关注 NATS 的慢消费者阈值与写超时配置：一旦 NATS 判定会话订阅为慢消费者，会话以 `ErrSlowConsumer` 失败，不会静默丢帧后继续。
 - 单个 NATS 连接与单个会话的吞吐有上限；需要更高并发时增加会话或 NATS 连接，并在目标拓扑上实测（见 [benchmarks.md](benchmarks.md) 的 caveat）。
-- 心跳/空闲超时保持默认正值适合大多数部署；同时设为 0 会关闭空闲检测，对端失联时只能依赖 NATS 连接状态或上层超时发现。
+- 心跳/空闲超时保持默认正值适合大多数部署；同时设为 0 会关闭空闲检测，对端进程崩溃失联时既没有空闲超时也收不到 NATS 连接状态变化，会话、订阅与缓冲区会保留到上层超时、本地 `Close`、`Listener.Close` 或进程退出（见 §8.1）。
 
 ## 8. 可观测性与故障处理
 
 - 为两侧的 `nats.Conn` 配置 `nats.ErrorHandler`，记录 `nats.ErrPermissionViolation`、慢消费者、认证失败等异步错误；为 `drpcnats.WithErrorHandler` 配置非阻塞回调，记录会话级后台失败（`ErrProtocol`、`ErrIdleTimeout`、`ErrSlowConsumer`、`ErrClosed` 等）。两个回调都在 NATS 调度 goroutine 上执行，不得阻塞或做重活。`WithErrorHandler` 回调自身 panic 会被隔离在回调边界（恢复并计数），不会拖垮 NATS goroutine；但库不内建日志或限流，持续坏帧会持续触发回调，日志采样与速率控制由部署侧完成。`REFUSE` 与 `Close` 时的 `FIN` 发布失败也经该回调报告。
 - 已知边界与漏洞报告渠道见根目录 [SECURITY.md](../SECURITY.md)：`sid` 不是认证凭据、没有调用方身份与内建加密、core NATS 为 at-most-once、取消会拆整条客户端连接、资源上界依赖 `WithMaxSessions`/`WithAcceptBacklog`/`WithWindow` 与 NATS 权限。
 - `Dial` 错误分类：包装 `nats.ErrNoResponders` 表示当前没有 listener 订阅 open subject（未部署、全部摘流、权限/前缀不匹配）；包装 `ErrRefused` 表示被拒绝（`busy` 为限额或摘流中，`closed` 为 listener 正在关闭，其他为协议/内部错误）；包装 `context.DeadlineExceeded` 多为握手超时（路由未收敛、权限不足或网络问题）。
-- **NATS 短暂断线与重连**：`nats.go` 会自动重连，但已有 drpc 会话不保证存活。断线期间丢失的帧在恢复后表现为序号缺口（`ErrProtocol`），无流量时可能表现为 `ErrIdleTimeout`；重连后应重新 `Dial` 建立新会话，不要复用旧 `drpc.Conn`。上层重试应只针对幂等或可安全重放的调用。
+- **NATS 断线、重连与重启**：`nats.go` 会自动重连并重发订阅，但已有 drpc 会话不保留。任一端观察到 `DISCONNECTED`/`RECONNECTING` 就立即把该 NATS 连接上的全部会话以 `ErrClosed` 失败并释放定时器、订阅与缓冲，不等丢帧后的 `ErrProtocol` 或 `ErrIdleTimeout`，避免出现心跳仍在刷新空闲定时器的僵尸会话。重连完成后 listener 继续有效（open 订阅无在途状态，自动恢复）并接受新 `Dial`；旧 `drpc.Conn` 不可复用。上层重试应只针对幂等或可安全重放的调用（`TestListenerSurvivesNATSReconnectAfterServerRestart` 覆盖 NATS server 关闭并在同端口重启的场景）。
+- **listener 自动关闭**：NATS 连接永久关闭/断开（含 `nc.Drain()`）或 open 订阅被关闭/成为慢消费者时，`Listener` 自动关闭，`Accept` 返回 `net.ErrClosed`，`StopAccepting`/`ResumeAccepting` 返回 `ErrClosed`；连接已死时其上会话以 `ErrClosed` 失败（不向死连接发 `FIN`），仅 open 订阅慢消费者时会话优雅 `Close`（发送 `FIN`）。应用/supervisor 应把 `Accept` 返回 `net.ErrClosed` 视为 listener 生命周期结束并重建。
 - 被取消的进行中 RPC 会按 drpc 自身语义关闭整条客户端连接；这是 drpc 的行为，与传输无关，`drpcpool` 会自动丢弃并重建连接。
-- 建议监控：活跃会话数、`Dial` 失败分类、`ErrRefused` 的拒绝码、`ErrSlowConsumer`/`ErrProtocol`/`ErrIdleTimeout` 计数、listener 是否处于摘流状态、leafnode 连接数与重连次数（方案 B）。
+- 建议监控：活跃会话数、`Dial` 失败分类、`ErrRefused` 的拒绝码、`ErrSlowConsumer`/`ErrProtocol`/`ErrIdleTimeout`/`ErrClosed` 计数、listener 是否处于摘流或已关闭状态、`nats.Conn.NumSubscriptions()`（基线：空闲 listener 仅有 1 个 open 订阅，每个会话每侧 2 个，关闭后应回落）、`nats.Conn` 重连次数与 `ClosedHandler`、leafnode 连接数与重连次数（方案 B）。
+
+### 8.1 异常终止与标准用法
+
+客户端/服务端进程崩溃、被 `kill`、网络分区、NATS server 关闭或重启时，`drpc-nats` 只能回收自己观察到的资源。崩溃进程自身的内存、goroutine、定时器与到 NATS 的 TCP 连接由操作系统回收；NATS server 检测到连接断开后会删除该客户端的订阅。仍存活的对端通过两条路径回收旧会话：
+
+- NATS 连接状态变化（`DISCONNECTED`/`RECONNECTING`/`CLOSED` 或 `nc.Drain()`）：立即 `ErrClosed`，释放会话订阅、定时器与缓冲；
+- 对端只是进程消失而 NATS 连接仍在（或对端不再发帧）：默认心跳/空闲超时（20s/60s）以 `ErrIdleTimeout` 回收，客户端停止 `PING` 后两端空闲定时器都会到期。
+
+避免把“对端已死”变成无界占用的标准用法：
+
+- **客户端调用**：每个一元调用与流都带 `context` deadline 或 `drpcconn`/`drpcpool` 层超时；读完或放弃后显式 `Close`。被取消的进行中 RPC 会拆掉整条客户端连接（drpc 语义），不要复用旧 `drpc.Conn`。
+- **服务端处理**：把 `Listener` 交给 `drpcserver.Serve`，由它在读循环 EOF/错误时关闭会话；handler 必须尊重 ctx/deadline 并及时返回，不在 handler 内做无超时阻塞 I/O。需要整体上界时通过取消 `Serve` 的 ctx 与 `Listener.Close`（或给连接设置 deadline）收尾。
+- **存活检测双侧保持默认**：不要只在一侧或两侧同时把 `WithHeartbeatInterval`/`WithSessionIdleTimeout` 设为 0。关闭后静默崩溃的对端不再有 60s 自动回收，只剩上层超时、本地 `Close`、`Listener.Close` 或进程退出；协议没有保活能力位，运行期无法检测两侧配置不对称。
+- **NATS 连接显式配置**：`nats.MaxReconnects`（有界或 `-1`）、`nats.ReconnectWait`、`nats.ReconnectBufSize`、`nats.PingInterval`/`nats.MaxPingsOut`；两侧注册 `nats.ErrorHandler` 与 `drpcnats.WithErrorHandler`。监听 `nats.ClosedHandler` 或由 supervisor 检测 `nc.IsClosed()`：连接永久关闭后 `Listener` 自动关闭、其上会话 `ErrClosed`，supervisor 应关闭旧 `Listener`、新建 NATS 连接并重新 `Listen`；`drpc-nats` 不会在已关闭的 `*nats.Conn` 上自动重建连接或 listener。
+- **优雅退出顺序**：先 `StopAccepting()` 摘流，等待在途会话结束或 grace period 到期，取消 `drpcserver.Serve` 的 ctx / `Listener.Close()`，最后 `nc.Close()` 或 `nc.Drain()`。`nc.Drain()` 会排空并关闭 open 订阅与会话订阅，listener 自动关闭且会话以 `ErrClosed` 结束；客户端一侧的会话由自身空闲超时或整体调用超时回收。
+- **监控与回收验证**：`nats.Conn.NumSubscriptions()` 空闲 listener 应为 1、每个会话每侧 2 个，异常后应回落；`Accept` 返回 `net.ErrClosed`、`ErrClosed`/`ErrIdleTimeout`/`ErrSlowConsumer`/`ErrProtocol` 计数、`WithMaxSessions` 饱和与 `REFUSE busy`（名额是否释放）、重连次数、`ClosedHandler`。
+- **残余边界**：
+  - 进程被强杀后没有任何清理代码能运行：本进程资源靠操作系统回收；对端靠 NATS 连接断开/重连或默认空闲超时（60s）发现。关闭存活检测时只能靠上层超时、本地 `Close` 或进程退出。
+  - 服务端收到对端 `FIN` 后不会自动关闭本地会话（见 [protocol.md](protocol.md) §7.2）：需要 `drpcserver`/应用读取 EOF 并本地 `Close`；若应用既不读也不关（或会话一直未被 `Accept`），会话及其订阅保留到 `Listener.Close` 或进程退出。
+  - 客户端在 `Dial` 握手阶段取消或超时：服务端可能已建立会话但尚未被 `Accept`，且客户端不会为未建立的会话发送 `FIN`，该会话只能等空闲超时（默认 60s）回收；关闭存活检测时保留到 `Listener.Close`/进程退出。建议服务端 `Accept` 循环持续运行并让 `drpcserver` 处理短命会话。
+  - NATS `MaxReconnects=-1` 且 NATS server 长时间不可达时，连接停留在 `RECONNECTING`：会话已全部失败，但 listener 不会自动关闭（它等待重连以继续服务）。需要上界时设置有界的 `MaxReconnects`（耗尽后连接进入 `CLOSED`，listener 自动关闭），或由 supervisor 主动关闭。
+  - core NATS 只保证 at-most-once：重连/NATS 重启期间丢失的帧无法恢复，`drpc-nats` 选择立即失败会话而不是续传；已取消/失败调用是否可重试由调用方按业务幂等性决定。
+  - 自动关闭后的 `Listener` 不能恢复（`StopAccepting`/`ResumeAccepting` 返回 `ErrClosed`，`Accept` 返回 `net.ErrClosed`）；必须重新 `Listen`。
+- **回归覆盖**：`TestClientProcessCrashReapsServerSession` 用真实子进程（`Kill()`）验证服务端在无 `FIN` 时按空闲超时回收会话、释放 `WithMaxSessions` 名额并取消数据/控制订阅（测试用 20ms/120ms 心跳/空闲加速，机制同默认 20s/60s）；`TestVanishedServerReapedByClientIdleTimeout`、`TestNATSDisconnectFailsSessionsAndClosesListener`、`TestNATSDrainFailsSessionsAndClosesListener`、`TestNATSConnectionCloseFailsSessions` 覆盖 NATS 连接断开/关闭/排空；`TestListenerSurvivesNATSReconnectAfterServerRestart` 覆盖 NATS server 重启与重连；`TestControlSubscriptionCloseFailsSession` 与 `TestOpenSubscriptionCloseShutsDownListener` 覆盖会话控制订阅与 listener open 订阅的 watcher。
 
 ## 9. 部署层面的非目标与限制
 
@@ -258,4 +284,5 @@ resume := func() {
 - 不内建服务注册中心、最少连接/加权调度、自动溢出、按版本/区域路由或自动故障转移；queue group 只负责分摊新会话，已有会话固定在原 listener。需要灰度/分流时通过不同 service/prefix/queue group 与独立部署实现。
 - `StopAccepting`/`ResumeAccepting` 只是摘流原语，不自动感知业务健康、不主动迁移已有会话；readiness 探针、排空等待与进程退出顺序由部署方编排。
 - `drpc-nats` 不提供 TLS、认证或密钥管理，全部依赖 NATS 部署；`sid` 不是认证机制。
-- 进程内测试覆盖协议、摘流、leaf node 拓扑与 subject ACL（`go test ./...`），但不覆盖真实跨主机网络、TLS/mTLS、多跳 leaf 或容量上限；上线前请在目标拓扑做连通性与容量验证。
+- 不提供强制终止 handler goroutine 或跨进程清理：进程崩溃后本进程资源由操作系统回收，对端会话依赖 NATS 连接状态变化（`ErrClosed`）或默认 60s 心跳/空闲超时（`ErrIdleTimeout`）回收；关闭存活检测、收到对端 `FIN` 后不本地关闭、握手阶段被放弃且服务端未 `Accept` 的会话存在保留到本地关闭的残余边界，详见 §8.1 与 [protocol.md](protocol.md) §9。
+- 进程内测试覆盖协议、摘流、leaf node 拓扑、subject ACL 与异常终止回收（含真实子进程 `Kill()`、NATS server 关闭/重启、NATS 连接关闭/排空与订阅 watcher；`go test ./...`），但不覆盖真实跨主机网络、TLS/mTLS、多跳 leaf 或容量上限；上线前请在目标拓扑做连通性与容量验证。

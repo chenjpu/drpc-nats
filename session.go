@@ -268,15 +268,27 @@ func (s *session) onHeartbeat() {
 	}
 }
 
-// watch fails the session as soon as the NATS connection is closed, or its
-// data subscription is closed or becomes a slow consumer (NATS starts
-// dropping messages). nats.go reports these only through status events, and
-// closing the connection does not notify subscription listeners, so the
-// watcher listens on both the subscription and the connection. It exits when
-// the session terminates.
-func (s *session) watch(sub *nats.Subscription) {
-	subStatuses := sub.StatusChanged(nats.SubscriptionClosed, nats.SubscriptionSlowConsumer)
-	connStatuses := s.nc.StatusChanged(nats.CLOSED)
+// watch fails the session as soon as the NATS connection is lost (disconnected,
+// reconnecting, or closed), or when either session subscription is closed or
+// becomes a slow consumer (NATS starts dropping messages). A reconnect cannot
+// preserve a session: messages published by either side while the connection
+// was down are gone, so a session that kept running after RECONNECTING could
+// wait forever on a lost DATA, FIN, or CREDIT frame while heartbeats from both
+// ends kept the idle timers refreshed. nats.go reports subscription state only
+// through status events, and closing the connection does not notify
+// subscription listeners, so the watcher listens on both subscriptions and the
+// connection. It exits when the session terminates.
+func (s *session) watch() {
+	s.mu.Lock()
+	dataSub, ctrlSub := s.dataSub, s.ctrlSub
+	s.mu.Unlock()
+	if dataSub == nil || ctrlSub == nil {
+		s.fail(ErrClosed)
+		return
+	}
+	dataStatuses := dataSub.StatusChanged(nats.SubscriptionClosed, nats.SubscriptionSlowConsumer)
+	ctrlStatuses := ctrlSub.StatusChanged(nats.SubscriptionClosed, nats.SubscriptionSlowConsumer)
+	connStatuses := s.nc.StatusChanged(nats.DISCONNECTED, nats.RECONNECTING, nats.CLOSED)
 	defer s.nc.RemoveStatusListener(connStatuses)
 	if s.nc.IsClosed() {
 		s.fail(ErrClosed)
@@ -286,25 +298,40 @@ func (s *session) watch(sub *nats.Subscription) {
 		select {
 		case <-s.done:
 			return
-		case status, ok := <-subStatuses:
-			if !ok {
-				s.fail(ErrClosed)
+		case status, ok := <-dataStatuses:
+			if err := subscriptionFailure(status, ok); err != nil {
+				s.fail(err)
 				return
 			}
-			switch status {
-			case nats.SubscriptionSlowConsumer:
-				s.fail(ErrSlowConsumer)
-				return
-			case nats.SubscriptionClosed:
-				s.fail(ErrClosed)
+		case status, ok := <-ctrlStatuses:
+			if err := subscriptionFailure(status, ok); err != nil {
+				s.fail(err)
 				return
 			}
 		case status, ok := <-connStatuses:
-			if !ok || status == nats.CLOSED {
+			if !ok || status == nats.DISCONNECTED || status == nats.RECONNECTING || status == nats.CLOSED {
 				s.fail(ErrClosed)
 				return
 			}
 		}
+	}
+}
+
+// subscriptionFailure maps a subscription status event to the error that fails
+// the session. It returns nil for statuses that leave the stream intact. A
+// closed status channel (ok == false) is how nats.go reports a subscription
+// that was already closed before the watcher started listening.
+func subscriptionFailure(status nats.SubStatus, ok bool) error {
+	if !ok {
+		return ErrClosed
+	}
+	switch status {
+	case nats.SubscriptionSlowConsumer:
+		return ErrSlowConsumer
+	case nats.SubscriptionClosed:
+		return ErrClosed
+	default:
+		return nil
 	}
 }
 

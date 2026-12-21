@@ -17,13 +17,19 @@ package drpcnats_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
+	"os"
+	"os/exec"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/chenjpu/drpc-nats"
+	"github.com/chenjpu/drpc-nats/internal/natstest"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 )
 
@@ -418,6 +424,446 @@ func TestNATSConnectionCloseFailsSessions(t *testing.T) {
 	if _, err := server.Write([]byte("x")); err != nil {
 		t.Fatalf("server Write to dead peer: %v", err)
 	}
+}
+
+// TestVanishedServerReapedByClientIdleTimeout checks both ends when the server
+// process disappears without sending FIN: its local watcher fails the server
+// session and closes the listener with ErrClosed, while the client, whose NATS
+// connection is still up, reaps the silent session through the idle timeout
+// instead of keeping it alive on unanswered heartbeats.
+func TestVanishedServerReapedByClientIdleTimeout(t *testing.T) {
+	e := newEnv(t, nil)
+	liveness := []drpcnats.Option{
+		drpcnats.WithHeartbeatInterval(20 * time.Millisecond),
+		drpcnats.WithSessionIdleTimeout(120 * time.Millisecond),
+	}
+	var serverErrs, clientErrs errorSink
+	lis := e.listen(defaultService,
+		append([]drpcnats.Option{drpcnats.WithErrorHandler(serverErrs.handler())}, liveness...)...)
+	nc := e.client()
+	client, err := e.dial(nc, defaultService,
+		append([]drpcnats.Option{drpcnats.WithErrorHandler(clientErrs.handler())}, liveness...)...)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	server := e.accept(lis)
+
+	// Cut the server's NATS connection without a FIN, like a killed process.
+	e.serverNC.Close()
+
+	_ = client.SetReadDeadline(time.Now().Add(testTimeout))
+	start := time.Now()
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, drpcnats.ErrIdleTimeout) {
+		t.Fatalf("client Read after server vanished = %v, want ErrIdleTimeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("client took %v to reap vanished server, want about the 120ms idle timeout", elapsed)
+	}
+	_ = server.SetReadDeadline(time.Now().Add(testTimeout))
+	if _, err := server.Read(make([]byte, 1)); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("server Read after its NATS connection closed = %v, want ErrClosed", err)
+	}
+	eventually(t, "server ErrClosed reported", func() bool {
+		return hasError(serverErrs.snapshot(), drpcnats.ErrClosed)
+	})
+	eventually(t, "client ErrIdleTimeout reported", func() bool {
+		return hasError(clientErrs.snapshot(), drpcnats.ErrIdleTimeout)
+	})
+	if _, err := lis.Accept(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Accept after listener NATS connection closed = %v, want net.ErrClosed", err)
+	}
+}
+
+// TestNATSDisconnectFailsSessionsAndClosesListener checks the failure path when
+// the NATS server goes away and the client connection enters reconnecting
+// instead of closing. Sessions must fail promptly with ErrClosed even with
+// liveness checking disabled, because a reconnect can silently lose frames; the
+// listener shuts down with its closed connection so Accept returns
+// net.ErrClosed.
+func TestNATSDisconnectFailsSessionsAndClosesListener(t *testing.T) {
+	e := newEnv(t, nil)
+	noLiveness := []drpcnats.Option{
+		drpcnats.WithHeartbeatInterval(0),
+		drpcnats.WithSessionIdleTimeout(0),
+	}
+	var serverErrs, clientErrs errorSink
+	lis := e.listen(defaultService,
+		append([]drpcnats.Option{drpcnats.WithErrorHandler(serverErrs.handler())}, noLiveness...)...)
+
+	// A default (reconnecting) client connection: shutting down the NATS server
+	// moves it to RECONNECTING rather than CLOSED.
+	clientNC, err := nats.Connect(e.url,
+		nats.Name("drpc-nats-disconnect-test"),
+		nats.ReconnectWait(20*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(clientNC.Close)
+	client, err := drpcnats.Dial(context.Background(), clientNC, defaultService,
+		append([]drpcnats.Option{drpcnats.WithErrorHandler(clientErrs.handler())}, noLiveness...)...)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	server := e.accept(lis)
+
+	acceptErr := make(chan error, 1)
+	go func() {
+		_, err := lis.Accept()
+		acceptErr <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// Stop the NATS server: both connections lose their socket. The listener's
+	// connection does not reconnect; the client's keeps retrying in the
+	// background until cleanup closes it.
+	e.srv.Shutdown()
+	e.srv.WaitForShutdown()
+
+	_ = client.SetReadDeadline(time.Now().Add(testTimeout))
+	start := time.Now()
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("client Read after NATS disconnect = %v, want ErrClosed", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("client session took %v to fail after NATS disconnect, want promptly", elapsed)
+	}
+	_ = server.SetReadDeadline(time.Now().Add(testTimeout))
+	if _, err := server.Read(make([]byte, 1)); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("server Read after NATS disconnect = %v, want ErrClosed", err)
+	}
+	select {
+	case err := <-acceptErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Accept after NATS disconnect = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("Accept stayed blocked after the listener's NATS connection closed")
+	}
+	eventually(t, "client ErrClosed reported", func() bool {
+		return hasError(clientErrs.snapshot(), drpcnats.ErrClosed)
+	})
+	eventually(t, "server ErrClosed reported", func() bool {
+		return hasError(serverErrs.snapshot(), drpcnats.ErrClosed)
+	})
+	if err := lis.StopAccepting(); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("StopAccepting after NATS disconnect = %v, want ErrClosed", err)
+	}
+	if err := lis.ResumeAccepting(); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("ResumeAccepting after NATS disconnect = %v, want ErrClosed", err)
+	}
+	if err := lis.Close(); err != nil {
+		t.Fatalf("Close after NATS disconnect = %v, want nil", err)
+	}
+}
+
+// TestListenerSurvivesNATSReconnectAfterServerRestart restarts the NATS server
+// on the same port while both connections are configured to reconnect. Old
+// sessions must fail promptly with ErrClosed on the reconnect (frames published
+// while the server was down are lost), but the listener itself stays open: its
+// open subscription carries no in-flight state, NATS re-subscribes it after the
+// reconnect, and new sessions work without recreating the listener.
+func TestListenerSurvivesNATSReconnectAfterServerRestart(t *testing.T) {
+	srv := natstest.RunServerOnly(t, nil)
+	_, portStr, err := net.SplitHostPort(srv.Addr().String())
+	if err != nil {
+		t.Fatalf("split server address: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("parse server port: %v", err)
+	}
+	reconnectOpts := []nats.Option{
+		nats.ReconnectWait(10 * time.Millisecond),
+		nats.MaxReconnects(-1),
+	}
+	serverNC, err := nats.Connect(srv.ClientURL(), reconnectOpts...)
+	if err != nil {
+		t.Fatalf("connect server NATS: %v", err)
+	}
+	t.Cleanup(serverNC.Close)
+	clientNC, err := nats.Connect(srv.ClientURL(), reconnectOpts...)
+	if err != nil {
+		t.Fatalf("connect client NATS: %v", err)
+	}
+	t.Cleanup(clientNC.Close)
+
+	var serverErrs, clientErrs errorSink
+	lis, err := drpcnats.Listen(serverNC, defaultService, drpcnats.WithErrorHandler(serverErrs.handler()))
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = lis.Close() })
+	client, err := drpcnats.Dial(context.Background(), clientNC, defaultService,
+		drpcnats.WithErrorHandler(clientErrs.handler()))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	serverConn, err := lis.Accept()
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	roundTrip(t, client, serverConn, []byte("before restart"))
+
+	// Take the NATS server down and bring a fresh one up on the same port.
+	srv.Shutdown()
+	srv.WaitForShutdown()
+	natstest.RunServerOnly(t, func(o *server.Options) { o.Port = port })
+
+	// The old sessions observe the reconnect and fail immediately, with no
+	// idle timeout configured.
+	_ = client.SetReadDeadline(time.Now().Add(testTimeout))
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("client Read after NATS reconnect = %v, want ErrClosed", err)
+	}
+	_ = serverConn.SetReadDeadline(time.Now().Add(testTimeout))
+	if _, err := serverConn.Read(make([]byte, 1)); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("server Read after NATS reconnect = %v, want ErrClosed", err)
+	}
+	eventually(t, "client ErrClosed reported", func() bool {
+		return hasError(clientErrs.snapshot(), drpcnats.ErrClosed)
+	})
+	eventually(t, "server ErrClosed reported", func() bool {
+		return hasError(serverErrs.snapshot(), drpcnats.ErrClosed)
+	})
+
+	// Wait for both connections to reattach to the new server.
+	eventually(t, "server NATS connection reconnected", func() bool {
+		return serverNC.Status() == nats.CONNECTED
+	})
+	eventually(t, "client NATS connection reconnected", func() bool {
+		return clientNC.Status() == nats.CONNECTED
+	})
+
+	// The listener kept its open subscription across the reconnect and accepts
+	// fresh sessions. Retry Dial briefly while the restarted server finishes
+	// activating the re-subscribed open queue.
+	var fresh net.Conn
+	eventually(t, "fresh Dial after reconnect", func() bool {
+		conn, err := drpcnats.Dial(context.Background(), clientNC, defaultService)
+		if err != nil {
+			return false
+		}
+		fresh = conn
+		return true
+	})
+	t.Cleanup(func() { _ = fresh.Close() })
+	freshServer, err := lis.Accept()
+	if err != nil {
+		t.Fatalf("Accept after reconnect: %v", err)
+	}
+	t.Cleanup(func() { _ = freshServer.Close() })
+	roundTrip(t, fresh, freshServer, []byte("after restart"))
+}
+
+// TestNATSDrainFailsSessionsAndClosesListener checks that draining the shared
+// NATS connection tears the listener and its sessions down instead of leaving
+// Accept blocked and sessions half-alive: the server session fails with
+// ErrClosed, the listener closes, and the client reaps the abandoned session
+// through its idle timeout (the server no longer answers heartbeats).
+func TestNATSDrainFailsSessionsAndClosesListener(t *testing.T) {
+	e := newEnv(t, nil)
+	liveness := []drpcnats.Option{
+		drpcnats.WithHeartbeatInterval(20 * time.Millisecond),
+		drpcnats.WithSessionIdleTimeout(120 * time.Millisecond),
+	}
+	var serverErrs, clientErrs errorSink
+	lis := e.listen(defaultService,
+		append([]drpcnats.Option{drpcnats.WithErrorHandler(serverErrs.handler())}, liveness...)...)
+	client, err := e.dial(e.client(), defaultService,
+		append([]drpcnats.Option{drpcnats.WithErrorHandler(clientErrs.handler())}, liveness...)...)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	server := e.accept(lis)
+
+	acceptErr := make(chan error, 1)
+	go func() {
+		_, err := lis.Accept()
+		acceptErr <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	if err := e.serverNC.Drain(); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	eventually(t, "server NATS connection closed after drain", e.serverNC.IsClosed)
+
+	_ = server.SetReadDeadline(time.Now().Add(testTimeout))
+	if _, err := server.Read(make([]byte, 1)); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("server Read after NATS drain = %v, want ErrClosed", err)
+	}
+	select {
+	case err := <-acceptErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Accept after NATS drain = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("Accept stayed blocked after the listener's NATS connection drained")
+	}
+	if err := lis.StopAccepting(); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("StopAccepting after NATS drain = %v, want ErrClosed", err)
+	}
+	if err := lis.ResumeAccepting(); !errors.Is(err, drpcnats.ErrClosed) {
+		t.Fatalf("ResumeAccepting after NATS drain = %v, want ErrClosed", err)
+	}
+
+	_ = client.SetReadDeadline(time.Now().Add(testTimeout))
+	start := time.Now()
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, drpcnats.ErrIdleTimeout) {
+		t.Fatalf("client Read after server NATS drain = %v, want ErrIdleTimeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("client took %v to reap session after server NATS drain, want about the 120ms idle timeout", elapsed)
+	}
+	eventually(t, "server ErrClosed reported", func() bool {
+		return hasError(serverErrs.snapshot(), drpcnats.ErrClosed)
+	})
+	eventually(t, "client ErrIdleTimeout reported", func() bool {
+		return hasError(clientErrs.snapshot(), drpcnats.ErrIdleTimeout)
+	})
+	if _, err := e.dial(e.client(), defaultService); !errors.Is(err, nats.ErrNoResponders) {
+		t.Fatalf("Dial after listener shut down = %v, want nats.ErrNoResponders", err)
+	}
+}
+
+// TestClientProcessCrashReapsServerSession kills a separate client process
+// while its session is open and checks that the server reclaims the session
+// and its subscriptions on its own: with no FIN from the dead client, the idle
+// timeout reclaims the session, frees its slot, and unsubscribes its data and
+// control subjects.
+func TestClientProcessCrashReapsServerSession(t *testing.T) {
+	e := newEnv(t, nil)
+	sessionOpts := []drpcnats.Option{
+		drpcnats.WithHeartbeatInterval(20 * time.Millisecond),
+		drpcnats.WithSessionIdleTimeout(120 * time.Millisecond),
+	}
+	var serverErrs errorSink
+	lis := e.listen(defaultService,
+		append([]drpcnats.Option{
+			drpcnats.WithMaxSessions(1),
+			drpcnats.WithErrorHandler(serverErrs.handler()),
+		}, sessionOpts...)...)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClientProcessCrashHelper$", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"DRPCNATS_CRASH_HELPER=1",
+		"DRPCNATS_CRASH_URL="+e.url,
+	)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper process: %v", err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+
+	server := e.accept(lis)
+	_ = server.SetReadDeadline(time.Now().Add(testTimeout))
+	buf := make([]byte, len("hello"))
+	if _, err := io.ReadFull(server, buf); err != nil {
+		t.Fatalf("read helper payload: %v", err)
+	}
+	if string(buf) != "hello" {
+		t.Fatalf("helper payload = %q, want %q", buf, "hello")
+	}
+
+	// The only session slot is occupied while the helper's session is open.
+	probeNC := e.client()
+	if _, err := e.dial(probeNC, defaultService, sessionOpts...); !errors.Is(err, drpcnats.ErrRefused) {
+		t.Fatalf("Dial while helper holds the only slot = %v, want ErrRefused", err)
+	}
+
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill helper process: %v", err)
+	}
+	_ = cmd.Wait()
+	waited = true
+
+	_ = server.SetReadDeadline(time.Now().Add(testTimeout))
+	start := time.Now()
+	if _, err := server.Read(make([]byte, 1)); !errors.Is(err, drpcnats.ErrIdleTimeout) {
+		t.Fatalf("server Read after helper crash = %v, want ErrIdleTimeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("server took %v to reap the crashed client, want about the 120ms idle timeout", elapsed)
+	}
+	eventually(t, "server ErrIdleTimeout reported", func() bool {
+		return hasError(serverErrs.snapshot(), drpcnats.ErrIdleTimeout)
+	})
+
+	// The slot is free again; the dead session's subscriptions are gone, so the
+	// only subscription left on the server connection is the open subject.
+	var probe net.Conn
+	eventually(t, "session slot released after crash", func() bool {
+		conn, err := e.dial(probeNC, defaultService, sessionOpts...)
+		if err != nil {
+			return false
+		}
+		probe = conn
+		return true
+	})
+	probeServer := e.accept(lis)
+	_ = probe.Close()
+	_ = probeServer.Close()
+	eventually(t, "session subscriptions released after crash", func() bool {
+		return e.serverNC.NumSubscriptions() == 1
+	})
+	if got := e.serverNC.NumSubscriptions(); got != 1 {
+		t.Fatalf("server subscriptions after cleanup = %d, want 1 (open only)", got)
+	}
+}
+
+// TestClientProcessCrashHelper is the child half of
+// TestClientProcessCrashReapsServerSession. It starts a session, sends a byte,
+// and then waits to be killed; exiting on its own would close the session and
+// defeat the test.
+func TestClientProcessCrashHelper(t *testing.T) {
+	if os.Getenv("DRPCNATS_CRASH_HELPER") != "1" {
+		t.Skip("helper process for TestClientProcessCrashReapsServerSession")
+	}
+	nc, err := nats.Connect(os.Getenv("DRPCNATS_CRASH_URL"),
+		nats.NoReconnect(),
+		nats.Name("drpc-nats-crash-helper"),
+	)
+	if err != nil {
+		helperFail("connect NATS", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	conn, err := drpcnats.Dial(ctx, nc, defaultService,
+		drpcnats.WithHeartbeatInterval(20*time.Millisecond),
+		drpcnats.WithSessionIdleTimeout(120*time.Millisecond),
+	)
+	if err != nil {
+		helperFail("Dial", err)
+	}
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		helperFail("Write", err)
+	}
+	if err := nc.Flush(); err != nil {
+		helperFail("Flush", err)
+	}
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+// helperFail reports why the crash helper could not reach the waiting-for-kill
+// state and exits without running the parent's test gates.
+func helperFail(what string, err error) {
+	fmt.Fprintf(os.Stderr, "drpc-nats crash helper: %s: %v\n", what, err)
+	os.Exit(2)
 }
 
 // TestQueueGroupSharesOpens checks that two listeners in the same default

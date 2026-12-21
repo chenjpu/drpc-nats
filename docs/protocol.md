@@ -198,6 +198,7 @@ NATS 发布失败会以包装后的 NATS 错误使会话失败。同步发布的
 - 心跳与空闲定时器在会话进入已建立状态时启动（服务端先启动，因为它先宣布建立），在收到对端 FIN、本地关闭或失败时停止。
 - 空闲定时器（两端都运行）：最近一次收到**任何**入站帧（DATA、FIN、CREDIT、PING、PONG；握手期间的状态更新不计）起经过 `idleTimeout` 仍无入站流量，则以 `ErrIdleTimeout` 使会话失败。定时器到期时会复核最近接收时间，若期间有消息到达（`Reset` 竞争）则按剩余时间重排。
 - `heartbeat` 与 `idleTimeout` 必须同时为 0（关闭存活检测）或同时为正且 `heartbeat < idleTimeout`；只设置其中一个、负数、`heartbeat >= idleTimeout` 均在 `Listen`/`Dial` 参数校验阶段被拒绝。
+- 对端进程异常退出（崩溃、被 `kill`）而本端进程与 NATS 连接仍正常时，对端不会再发任何帧：默认 `heartbeat`/`idleTimeout` 下，客户端的 `PING` 得不到 `PONG`，两端都会在 `idleTimeout`（默认 60s）内以 `ErrIdleTimeout` 回收会话并取消订阅。心跳与空闲超时同时设为 0 时这条兜底路径不存在，只能依赖上层超时、`net.Conn` deadline 或本地 `Close`（见 [deployment.md](deployment.md) §8.1）。
 
 ## 7. 生命周期
 
@@ -217,24 +218,27 @@ NATS 发布失败会以包装后的 NATS 错误使会话失败。同步发布的
 - 对端 FIN 只会停止接收方向：已缓冲数据仍可被 `Read` 读完；缓冲清空后 `Read` 返回 `io.EOF`。
 - 停止心跳/空闲定时器，此后本地 `Write` 返回 `ErrClosed`。
 - 对端 FIN 不自动关闭本地会话或释放本地订阅；释放发生在本地 `Close`、会话失败或 listener 关闭时。使用 `drpcserver` 时，对端 FIN 会让读循环退出并由 `ServeOne` 关闭本地会话。
+- 因此，收到对端 FIN 后空闲/心跳定时器停止，若本地应用一直不读、不关（或会话尚未被 `Accept`），会话对象与其数据/控制订阅会保留到本地 `Close`、listener 关闭或进程退出；正常使用 `drpcserver` 或 `drpcconn` 时会由读循环的 EOF 触发本地关闭，不会长期滞留。
 
 ### 7.3 失败与错误映射
 
 - `fail(err)` 记录首个失败；若本地已正常关闭或已有失败则不覆盖。失败会置终止状态、唤醒全部等待者、停止定时器并释放订阅。`Read`/`Write` 返回该失败；`WithErrorHandler` 恰好收到一次该失败（没有设置回调则忽略）。
 - `ErrProtocol`：任何违反第 3–6 节的行为（握手回复非法、序号错误、FIN 后帧、超窗、credit 越界/溢出、畸形控制帧、空数据帧等）。
 - `ErrIdleTimeout`：第 6 节的空闲超时。
-- `ErrClosed`：本地 `Close`；NATS 连接关闭或排空；会话的数据订阅被关闭（`SubscriptionClosed`）；数据订阅被 NATS 判为慢消费者（`SubscriptionSlowConsumer`）时映射为 `ErrSlowConsumer`。会话用一个 `watch` goroutine 同时监听数据订阅的状态事件与 NATS 连接的 `CLOSED` 状态；会话终止时退出。
+- `ErrClosed`：本地 `Close`；NATS 连接进入 `DISCONNECTED`、`RECONNECTING`（主动重连）或 `CLOSED`/被排空；会话的数据订阅或控制订阅任一个被关闭（`SubscriptionClosed`）。任一订阅被 NATS 判为慢消费者（`SubscriptionSlowConsumer`）时映射为 `ErrSlowConsumer`。会话用一个 `watch` goroutine 同时监听数据订阅与控制订阅的状态事件，以及 NATS 连接的 `DISCONNECTED`、`RECONNECTING`、`CLOSED` 状态；会话终止时退出并注销连接状态监听。
+- **重连不保留会话**：`nats.go` 在可重连的断线时进入 `RECONNECTING` 并自动重连、重发订阅，但断线期间任何一端发布的消息都已丢失，重连后无法补齐丢失的 DATA、FIN 或 CREDIT。若继续保留会话，心跳与 PONG 仍会刷新两端空闲定时器，形成“连接活着但流已停滞”的僵尸会话；因此一端观察到 `RECONNECTING`/`DISCONNECTED` 就立即以 `ErrClosed` 失败该端上的全部会话并取消订阅。重连完成后 listener 仍然有效（open 订阅无在途状态，NATS 会自动重发），新 `Dial` 建立新会话；旧 `drpc.Conn` 不可复用。
 - `ErrRefused` / `nats.ErrNoResponders` / `context.DeadlineExceeded`：仅由 `Dial` 握手返回，不进入已建立会话。
 - 发布失败（例如 NATS 连接断开后的 `Publish`）以 `drpcnats: publish: <NATS 错误>` 包装并使会话失败；`errors.Is` 保留对底层 NATS 错误的匹配。`REFUSE` 与 `Close` 时的 `FIN` 发布失败不会使握手/`Close` 返回该错误，但同样经 `WithErrorHandler` 报告。`WithErrorHandler` 回调自身 panic 会被隔离在该回调边界（恢复并计数），不会拖垮 NATS 调度 goroutine。
 
 ### 7.4 Listener 生命周期
 
 - `Listen` 在返回前 `Flush` open 订阅，确保调用者随后立即 `Dial` 时订阅已生效。
-- `Accept` 返回队列中最旧的已建立会话；队列为空时阻塞。`Close` 之后 `Accept` 返回 `net.ErrClosed`。
-- `StopAccepting` 幂等，用于优雅摘流：置 draining 标记、取消 open subject 订阅并 `Flush`。返回后 NATS 不再把新 `OPEN` 路由到该 listener；同组其他 listener 照常接单，没有其他 listener 时 `Dial` 得到 no-responders。已有会话（含已建立但在 accept 队列中的会话）不受影响。置 draining 后才投递到本 listener 的 `OPEN` 回 `REFUSE busy`（`listener is not accepting sessions`）。由于 `Unsubscribe` 先在本地移除订阅，在 `Flush` 完成前与退出并发发布、已被服务器路由到本订阅的 `OPEN` 可能被本地丢弃，客户端表现为握手超时而非 `REFUSE`；摘流后新发起的 `Dial` 不受此窗口影响。
-- `ResumeAccepting` 幂等：以原 queue group 重新订阅 open subject 并等待订阅在服务器生效，然后清除 draining 标记。`Close` 之后 `StopAccepting`/`ResumeAccepting` 返回包装 `net.ErrClosed` 的 `ErrClosed`。
-- `Close` 幂等并返回 `nil`：标记关闭、关闭 `closeCh` 唤醒 `Accept`、取消订阅 open subject、对当前所有会话（已接受与队列中的）调用 `Close`。已排队但未被 `Accept` 的会话也会被关闭；会话终止时自动从队列与计数中移除。`Close` 在 draining 状态下同样有效，并会关闭全部已有会话。
-- 会话计数在 `onOpen` 分配名额后递增，在会话终止钩子中恰好递减一次；因为会话在入队前就已计入名额，`Close`/`StopAccepting` 与 `onOpen` 的竞争由 listener 互斥锁串行化。控制操作（`StopAccepting`、`ResumeAccepting`、`Close`）之间由单独的互斥锁串行化，且获取顺序固定为控制锁在前、状态锁在后。
+- `Accept` 返回队列中最旧的已建立会话；队列为空时阻塞。`Close` 或 listener 自动关闭之后 `Accept` 返回 `net.ErrClosed`。
+- `StopAccepting` 幂等，用于优雅摘流：置 draining 标记、通知 open 订阅的 watcher 退出、取消 open subject 订阅并 `Flush`。返回后 NATS 不再把新 `OPEN` 路由到该 listener；同组其他 listener 照常接单，没有其他 listener 时 `Dial` 得到 no-responders。已有会话（含已建立但在 accept 队列中的会话）不受影响。置 draining 后才投递到本 listener 的 `OPEN` 回 `REFUSE busy`（`listener is not accepting sessions`）。由于 `Unsubscribe` 先在本地移除订阅，在 `Flush` 完成前与退出并发发布、已被服务器路由到本订阅的 `OPEN` 可能被本地丢弃，客户端表现为握手超时而非 `REFUSE`；摘流后新发起的 `Dial` 不受此窗口影响。
+- `ResumeAccepting` 幂等：以原 queue group 重新订阅 open subject 并等待订阅在服务器生效，然后清除 draining 标记并为新订阅启动 watcher。`Close` 之后或 listener 自动关闭之后，`StopAccepting`/`ResumeAccepting` 返回包装 `net.ErrClosed` 的 `ErrClosed`。
+- `Close` 幂等并返回 `nil`：标记关闭、关闭 `closeCh` 唤醒 `Accept`、取消订阅 open subject、对当前所有会话（已接受与队列中的）调用 `Close`。已排队但未被 `Accept` 的会话也会被关闭；会话终止时自动从队列与计数中移除。`Close` 在 draining 状态下同样有效，并会关闭全部已有会话。正常 `Close` 让会话先发完待发布数据与 `FIN` 再释放订阅；重复调用等待收尾完成后返回。
+- **自动关闭**：listener 有两个 watcher。`watchConn` 监听借用 NATS 连接的 `DISCONNECTED`/`CLOSED`（不监听 `RECONNECTING`：open 订阅无在途会话状态，重连后 `nats.go` 会自动重发订阅，listener 继续接受新会话；旧会话已由会话 watcher 在 `RECONNECTING` 时失败）；`watchOpen` 监听 open 订阅的 `SubscriptionClosed` 与 `SubscriptionSlowConsumer`。连接永久断开/关闭/排空，或 open 订阅意外被关闭/成为慢消费者时，listener 自动进入关闭状态：唤醒 `Accept` 返回 `net.ErrClosed`，取消 open 订阅，并处理已有会话——连接已关闭或排空时以 `ErrClosed` 失败会话（不再向已死连接发布 `FIN`），连接仍健康（仅 open 订阅慢消费者）时优雅 `Close` 会话发送 `FIN`。`StopAccepting` 在 `Unsubscribe` 前先关闭对应 watcher 的停止信号，所以摘流触发的 `SubscriptionClosed` 不会误触发自动关闭。
+- 会话计数在 `onOpen` 分配名额后递增，在会话终止钩子中恰好递减一次；因为会话在入队前就已计入名额，`Close`、`StopAccepting`、自动关闭与 `onOpen` 的竞争由 listener 互斥锁串行化。控制操作（`StopAccepting`、`ResumeAccepting`、`Close`）之间由单独的互斥锁串行化，且获取顺序固定为控制锁在前、状态锁在后；自动关闭只执行一次（先到者置 `closed` 并负责收尾，其他调用等待 `shutdownDone`）。
 
 ## 8. 上限与常量
 
@@ -263,6 +267,7 @@ NATS 发布失败会以包装后的 NATS 错误使会话失败。同步发布的
 - **边界检查**：所有帧先校验长度、类型与数值范围再使用；序号与 credit 运算在溢出前检查上限（`credit + amount > 1 GiB`）；入站 `REFUSE` 超过 259 字节（3 字节头 + 256 字节原因）按协议错误处理，避免对端用超长原因放大错误字符串。
 - **会话 ID 的生成**：`sid` 由 `crypto/rand.Read` 生成 16 字节随机数；随机源失败时 `Dial` 返回错误且不发布任何 NATS 消息，不 panic。
 - **拒绝服务面**：任何能向会话 subject 发布的客户端都能使会话失败或占用 listener 名额；需要隔离时用 NATS 账号/权限把不同服务的 subject 命名空间分开，并为 listener 设置合适的 `WithMaxSessions` 与 `WithAcceptBacklog`。`WithErrorHandler` 不得阻塞，因为它在 NATS 调度 goroutine 上调用；回调自身 panic 会在回调边界被恢复并计数，但库不做日志或限流，速率控制属于部署侧日志策略。
+- **异常终止的资源回收与残余边界**：本端会话在本地 `Close`、失败、NATS 连接断线/关闭/排空、任一订阅关闭或 listener 关闭时释放定时器、订阅、发送/接收缓冲与 watcher；对端进程崩溃时本端依靠默认心跳/空闲超时（60s）或 NATS 连接状态变化回收。心跳与空闲超时同时为 0 时没有静默对端回收路径；收到对端 `FIN` 后若不本地关闭、客户端在握手阶段放弃或超时而服务端会话尚未被 `Accept`，该会话在服务端依赖空闲超时或 `Listener.Close` 回收。完整标准用法见 [deployment.md](deployment.md) §8.1。
 - **超时选项**：握手、心跳与空闲超时在 `Listen`/`Dial` 入口校验为正且不超过 `MaxInt64` 纳秒取整到毫秒，防止与 `time.Now()` 相加时溢出。
 
 漏洞报告渠道与完整已知边界见仓库根目录的 [SECURITY.md](../SECURITY.md)。

@@ -35,14 +35,27 @@ type Listener interface {
 	// out of its NATS queue group so no new sessions are routed to it.
 	// Existing sessions, including established sessions not yet returned by
 	// Accept, continue to work. StopAccepting is idempotent and returns
-	// [ErrClosed] after Close.
+	// [ErrClosed] after Close or after the listener shut down because its NATS
+	// connection died or its open subscription was closed or became a slow
+	// consumer.
 	StopAccepting() error
 
 	// ResumeAccepting puts a listener stopped by StopAccepting back into its
 	// queue group and waits until the open subscription is active. It is a
 	// no-op on a listener that is already accepting and returns [ErrClosed]
-	// after Close.
+	// after Close or after the listener shut down on its own.
 	ResumeAccepting() error
+}
+
+// openSubscription is one queue subscription to the open subject together with
+// the watcher that tears the listener down if the subscription dies
+// unexpectedly. stop is closed before an intentional Unsubscribe so the
+// resulting SubscriptionClosed event is ignored; done closes when the watcher
+// has exited.
+type openSubscription struct {
+	sub  *nats.Subscription
+	stop chan struct{}
+	done chan struct{}
 }
 
 // listener accepts sessions opened on the NATS open subject. It implements
@@ -55,7 +68,6 @@ type listener struct {
 	openSubject string
 	queueGroup  string
 	chunkSize   int
-	sub         *nats.Subscription
 
 	acceptWake chan struct{}
 	closeCh    chan struct{}
@@ -64,6 +76,14 @@ type listener struct {
 	// ResumeAccepting, and Close. It is always taken before mu.
 	ctlMu sync.Mutex
 
+	// connStop, connWatchDone, and shutdownDone belong to the watcher that
+	// closes the listener when the borrowed NATS connection is closed. They are
+	// created by Listen and never replaced.
+	connStop      chan struct{}
+	connStopOnce  sync.Once
+	connWatchDone chan struct{}
+	shutdownDone  chan struct{}
+
 	mu       sync.Mutex
 	closed   bool
 	draining bool
@@ -71,6 +91,7 @@ type listener struct {
 	sessions map[*session]struct{}
 	accepted map[*session]bool
 	acceptQ  []*session
+	open     *openSubscription
 }
 
 // Listen subscribes to session opens for service on nc and returns a
@@ -85,7 +106,9 @@ type listener struct {
 // StopAccepting takes the listener out of the queue group without disturbing
 // its existing sessions, and ResumeAccepting puts it back. Closing the listener
 // unsubscribes the open subject and closes every session the listener created,
-// accepted or not.
+// accepted or not. The listener also shuts down by itself when nc is closed or
+// draining, or when the open subscription is closed or becomes a slow consumer,
+// so Accept never stays blocked on a listener that cannot receive opens.
 func Listen(nc *nats.Conn, service string, opts ...Option) (Listener, error) {
 	if nc == nil {
 		return nil, errors.New("drpcnats: nil NATS connection")
@@ -109,15 +132,18 @@ func Listen(nc *nats.Conn, service string, opts ...Option) (Listener, error) {
 	}
 
 	l := &listener{
-		nc:          nc,
-		cfg:         cfg,
-		service:     service,
-		openSubject: cfg.prefix + "." + service,
-		chunkSize:   chunk,
-		acceptWake:  make(chan struct{}, 1),
-		closeCh:     make(chan struct{}),
-		sessions:    make(map[*session]struct{}),
-		accepted:    make(map[*session]bool),
+		nc:            nc,
+		cfg:           cfg,
+		service:       service,
+		openSubject:   cfg.prefix + "." + service,
+		chunkSize:     chunk,
+		acceptWake:    make(chan struct{}, 1),
+		closeCh:       make(chan struct{}),
+		connStop:      make(chan struct{}),
+		connWatchDone: make(chan struct{}),
+		shutdownDone:  make(chan struct{}),
+		sessions:      make(map[*session]struct{}),
+		accepted:      make(map[*session]bool),
 	}
 	l.queueGroup = cfg.queueGroup
 	if l.queueGroup == "" {
@@ -131,7 +157,9 @@ func Listen(nc *nats.Conn, service string, opts ...Option) (Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("drpcnats: %w", err)
 	}
-	l.sub = sub
+	l.open = &openSubscription{sub: sub, stop: make(chan struct{}), done: make(chan struct{})}
+	go l.watchOpen(l.open)
+	go l.watchConn()
 	return l, nil
 }
 
@@ -243,7 +271,7 @@ func (l *listener) startServerSession(s *session, subj sessionSubjects, chunk in
 	s.established.Store(true)
 	s.startTimersLocked()
 	s.mu.Unlock()
-	go s.watch(dataSub)
+	go s.watch()
 
 	if err := l.nc.Publish(subj.s2c, encodeAccept(chunk)); err != nil {
 		l.report(publishError(err))
@@ -348,13 +376,129 @@ func (l *listener) Accept() (net.Conn, error) {
 	}
 }
 
+// watchOpen shuts the listener down if its open subscription dies
+// unexpectedly: nats.go closes the status channel when the subscription is
+// closed and reports a slow consumer once NATS starts dropping opens. An
+// intentional unsubscribe by StopAccepting or beginShutdown closes o.stop
+// before unsubscribing, so the resulting close event is ignored.
+func (l *listener) watchOpen(o *openSubscription) {
+	defer close(o.done)
+	statuses := o.sub.StatusChanged(nats.SubscriptionClosed, nats.SubscriptionSlowConsumer)
+	for {
+		select {
+		case <-o.stop:
+			return
+		case status, ok := <-statuses:
+			select {
+			case <-o.stop:
+				return
+			default:
+			}
+			if !ok || status == nats.SubscriptionClosed || status == nats.SubscriptionSlowConsumer {
+				// A closed or draining connection kills every session anyway,
+				// so fail them with ErrClosed instead of trying to publish FIN
+				// on a dead connection. A slow consumer on the open
+				// subscription leaves existing sessions healthy, so they are
+				// closed gracefully.
+				l.beginShutdown(l.nc.IsClosed() || l.nc.IsDraining(), false, o)
+				return
+			}
+		}
+	}
+}
+
+// watchConn shuts the listener down when the borrowed NATS connection is
+// closed (or disconnected without reconnecting), so Accept does not stay
+// blocked on a listener that can never receive another open. A connection that
+// is merely reconnecting does not close the listener: the open subscription
+// carries no in-flight state and nats.go re-subscribes it after a reconnect.
+func (l *listener) watchConn() {
+	defer close(l.connWatchDone)
+	statuses := l.nc.StatusChanged(nats.DISCONNECTED, nats.CLOSED)
+	defer l.nc.RemoveStatusListener(statuses)
+	if l.nc.IsClosed() {
+		l.beginShutdown(true, true, nil)
+		return
+	}
+	for {
+		select {
+		case <-l.connStop:
+			return
+		case status, ok := <-statuses:
+			if !ok || status == nats.DISCONNECTED || status == nats.CLOSED {
+				l.beginShutdown(true, true, nil)
+				return
+			}
+		}
+	}
+}
+
+// stopConnWatcher wakes the connection watcher at most once.
+func (l *listener) stopConnWatcher() {
+	l.connStopOnce.Do(func() { close(l.connStop) })
+}
+
+// beginShutdown tears the listener down at most once: it marks the listener
+// closed, wakes Accept, unsubscribes the open subject, and either fails or
+// closes every session the listener created. selfConn and selfOpen identify
+// the watcher calling it (nil and false from Close) so a watcher never waits
+// for itself to exit. Every caller other than the watchers must wait on
+// shutdownDone before assuming teardown has finished.
+func (l *listener) beginShutdown(failSessions, selfConn bool, selfOpen *openSubscription) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.closed = true
+	close(l.closeCh)
+	l.acceptQ = nil
+	sessions := make([]*session, 0, len(l.sessions))
+	for s := range l.sessions {
+		sessions = append(sessions, s)
+	}
+	o := l.open
+	l.open = nil
+	if o != nil {
+		close(o.stop)
+	}
+	l.mu.Unlock()
+
+	l.stopConnWatcher()
+	if o != nil {
+		if o != selfOpen {
+			<-o.done
+		}
+		_ = o.sub.Unsubscribe()
+	}
+	if !selfConn {
+		<-l.connWatchDone
+	}
+	for _, s := range sessions {
+		if failSessions {
+			s.fail(ErrClosed)
+		} else {
+			_ = s.Close()
+		}
+	}
+	close(l.shutdownDone)
+}
+
+// isClosed reports whether teardown has started.
+func (l *listener) isClosed() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
+}
+
 // StopAccepting takes the listener out of its queue group by unsubscribing the
 // open subject, so NATS stops routing new session opens to it. Sessions that
 // already exist, including established sessions waiting for Accept, are not
 // affected. An open already delivered when StopAccepting takes effect is
 // refused with a busy reason.
 //
-// StopAccepting is idempotent and returns [ErrClosed] after Close.
+// StopAccepting is idempotent and returns [ErrClosed] after Close or after the
+// listener shut down because its NATS connection or open subscription died.
 func (l *listener) StopAccepting() error {
 	l.ctlMu.Lock()
 	defer l.ctlMu.Unlock()
@@ -369,12 +513,19 @@ func (l *listener) StopAccepting() error {
 		return nil
 	}
 	l.draining = true
-	sub := l.sub
-	l.sub = nil
+	o := l.open
+	l.open = nil
+	if o != nil {
+		close(o.stop)
+	}
 	l.mu.Unlock()
 
-	if sub != nil {
-		if err := sub.Unsubscribe(); err != nil {
+	if o != nil {
+		<-o.done
+		if err := o.sub.Unsubscribe(); err != nil {
+			if l.isClosed() {
+				return ErrClosed
+			}
 			return fmt.Errorf("drpcnats: stop accepting: %w", err)
 		}
 	}
@@ -382,14 +533,21 @@ func (l *listener) StopAccepting() error {
 	// following Dial still be routed here and dropped locally, stalling until
 	// the handshake timeout.
 	if err := l.nc.FlushTimeout(l.cfg.handshakeTimeout); err != nil {
+		if l.isClosed() {
+			return ErrClosed
+		}
 		return fmt.Errorf("drpcnats: stop accepting: %w", err)
+	}
+	if l.isClosed() {
+		return ErrClosed
 	}
 	return nil
 }
 
 // ResumeAccepting rejoins the listener's queue group and waits until the open
 // subscription is active, undoing StopAccepting. It is a no-op on a listener
-// that is already accepting and returns [ErrClosed] after Close.
+// that is already accepting and returns [ErrClosed] after Close or after the
+// listener shut down because its NATS connection or open subscription died.
 func (l *listener) ResumeAccepting() error {
 	l.ctlMu.Lock()
 	defer l.ctlMu.Unlock()
@@ -407,18 +565,23 @@ func (l *listener) ResumeAccepting() error {
 
 	sub, err := l.subscribeOpen()
 	if err != nil {
+		if l.isClosed() {
+			return ErrClosed
+		}
 		return fmt.Errorf("drpcnats: resume accepting: %w", err)
 	}
 
+	o := &openSubscription{sub: sub, stop: make(chan struct{}), done: make(chan struct{})}
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
 		_ = sub.Unsubscribe()
 		return ErrClosed
 	}
-	l.sub = sub
+	l.open = o
 	l.draining = false
 	l.mu.Unlock()
+	go l.watchOpen(o)
 	return nil
 }
 
@@ -429,29 +592,8 @@ func (l *listener) ResumeAccepting() error {
 func (l *listener) Close() error {
 	l.ctlMu.Lock()
 	defer l.ctlMu.Unlock()
-
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return nil
-	}
-	l.closed = true
-	close(l.closeCh)
-	sub := l.sub
-	l.sub = nil
-	sessions := make([]*session, 0, len(l.sessions))
-	for s := range l.sessions {
-		sessions = append(sessions, s)
-	}
-	l.acceptQ = nil
-	l.mu.Unlock()
-
-	if sub != nil {
-		_ = sub.Unsubscribe()
-	}
-	for _, s := range sessions {
-		_ = s.Close()
-	}
+	l.beginShutdown(false, false, nil)
+	<-l.shutdownDone
 	return nil
 }
 

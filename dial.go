@@ -61,6 +61,24 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 		s.terminate()
 		return nil, err
 	}
+	// The caller may have given up while the reply subscriptions were being
+	// flushed. Return before publishing OPEN so the listener does not create a
+	// session that nobody is waiting for.
+	if err := ctx.Err(); err != nil {
+		s.terminate()
+		return nil, err
+	}
+
+	s.mu.Lock()
+	failed := s.failed
+	s.mu.Unlock()
+	if failed != nil {
+		// The watcher failed the session while the reply subscriptions were
+		// being flushed (for example the NATS connection dropped). Do not
+		// publish OPEN for a session that is already gone.
+		s.terminate()
+		return nil, failed
+	}
 
 	open := openFrame{sid: sidBytes, chunk: chunk, window: cfg.window}
 	if err := nc.PublishRequest(subj.open, subj.s2c, encodeOpen(open)); err != nil {
@@ -132,7 +150,7 @@ func (s *session) initReplySubscriptions(subj sessionSubjects) error {
 	s.mu.Lock()
 	s.dataSub, s.ctrlSub = dataSub, ctrlSub
 	s.mu.Unlock()
-	go s.watch(dataSub)
+	go s.watch()
 	return nil
 }
 

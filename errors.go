@@ -24,11 +24,12 @@ import (
 // Errors returned by the package. Errors returned from I/O on a session wrap
 // one of these where noted, so callers can test them with [errors.Is].
 var (
-	// ErrClosed reports that a session was closed locally, its peer closed the
-	// underlying NATS connection or subscription, or the peer sent FIN before
-	// the operation completed. It wraps [net.ErrClosed], so callers can match
-	// either sentinel with [errors.Is]. A Read that has consumed every byte
-	// before a peer's FIN returns [io.EOF] instead.
+	// ErrClosed reports that a session was closed locally, its underlying NATS
+	// connection was closed, drained, or lost connectivity (entered
+	// reconnecting), one of its NATS subscriptions was closed, or the peer sent
+	// FIN before the operation completed. It wraps [net.ErrClosed], so callers
+	// can match either sentinel with [errors.Is]. A Read that has consumed every
+	// byte before a peer's FIN returns [io.EOF] instead.
 	ErrClosed = fmt.Errorf("drpcnats: session closed: %w", net.ErrClosed)
 
 	// ErrProtocol reports a malformed frame, a sequence mismatch, a control
@@ -45,9 +46,9 @@ var (
 	// watchers through [WithErrorHandler] and as the error of pending I/O.
 	ErrIdleTimeout = errors.New("drpcnats: session idle timeout")
 
-	// ErrSlowConsumer reports that NATS dropped messages for a session
-	// subscription because its consumer could not keep up. It is reported
-	// through [WithErrorHandler] and as the error of pending I/O.
+	// ErrSlowConsumer reports that NATS dropped messages for a session's data
+	// or control subscription because its consumer could not keep up. It is
+	// reported through [WithErrorHandler] and as the error of pending I/O.
 	ErrSlowConsumer = errors.New("drpcnats: NATS slow consumer")
 )
 
