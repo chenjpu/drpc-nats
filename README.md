@@ -134,6 +134,12 @@ func Dial(ctx context.Context, nc *nats.Conn, service string, opts ...Option) (n
 
 默认值来源：`DefaultChunkSize`（64 KiB）与 drpc 自身的分帧默认值一致（`drpcwire.SplitData` 在 `n == 0` 时按 64 KiB 分片）；`DefaultWindow`（4 MiB）与 `drpcwire.ReaderOptions.MaximumBufferSize` 的默认值一致（每个方向的接收窗口对应 drpc 缓冲一个完整包所需的上限）。其余参数在 drpc 中没有对应定义（`drpcmanager.Options.InactivityTimeout` 默认 0 且只约束等待调用开始，`drpcwire.NewWriter` 的 4 KiB 只是内部写缓冲），按本项目的建议值处理，核对记录见 ADR-014。
 
+## 部署
+
+- 同集群、私有云/混合云的两种接法（出站 NATS 连接或私有云内 leaf node）、readiness + `StopAccepting`/`ResumeAccepting` 编排示例、TLS/认证、限额与故障处理见 [`docs/deployment.md`](docs/deployment.md)。
+- NATS subject 权限按服务命名空间 `<prefix>.<service>` 授权，最小权限表见 [`docs/deployment.md`](docs/deployment.md) §4，并由 `acl_test.go` 测试覆盖。`Listen` 的 open 订阅权限错误只经 NATS 异步错误通道上报，请为两侧的 `*nats.Conn` 配置 `nats.ErrorHandler`。
+- leaf node 拓扑（hub + leaf）下的会话往返、drpc 一元 RPC 与摘流/恢复由 `leaf_test.go` 覆盖。
+
 ## 语义与保证
 
 - **有序、单方向不重不漏**：每个数据 subject 上的帧带从 0 开始、逐帧加 1 的序号（`FIN` 也占一个序号）。出现缺口、重复、乱序、`FIN` 之后的任何帧或畸形帧，接收方立即以 `ErrProtocol` 终止会话，效果等同 TCP reset。core NATS 不重传，因此序号缺口不可能被悄悄容忍。
@@ -163,7 +169,7 @@ go test -race -count=1 ./...
 go vet ./...
 golangci-lint run ./...
 
-# 基准与分配预算
+# 基准与分配预算（NATS 基准 + TCP 对照基准，见 docs/benchmarks.md）
 go test -run '^$' -bench . -benchtime 1s -benchmem .
 go test -run '^TestBenchmarkBudgets$' -count=1 -v .
 
@@ -174,7 +180,8 @@ go test -run '^$' -fuzz '^FuzzParseHandshakeReply$' -fuzztime 5s .
 go test -run '^$' -fuzz '^FuzzParseCredit$' -fuzztime 5s .
 ```
 
-- 测试在进程内启动真实 `nats-server`（`internal/natstest`），不依赖外部服务。
+- 测试在进程内启动真实 `nats-server`（`internal/natstest`），不依赖外部服务；除传输/摘流/端到端外，还覆盖 hub+leaf 的 leaf node 拓扑（`leaf_test.go`）与最小权限/越权拒绝/租户前缀隔离（`acl_test.go`）。
+- TCP 对照基准（`BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`）与 NATS 基准成对运行，数字与 caveat 见 [`docs/benchmarks.md`](docs/benchmarks.md)。
 - `TestMain` 在所有测试结束后运行 `goleak`、NATS 服务端清理检查与 `internal/testgate` 资源门禁（goroutine、堆、描述符）。
 - 文档结构检查 `TestDocumentationConsistency` 校验 ADR 编号连续唯一、文档相对链接可达、CHANGELOG 含 `[Unreleased]`。
 - CI 见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：`build`（含 `GOARCH=386` vet）、`test`（文档检查、分配预算、`-race`）、`lint`（golangci-lint v2.15.0）、`vuln`（govulncheck，固定 Go 1.27.5）。
@@ -190,6 +197,8 @@ protoc --go_out=paths=source_relative:. --go-drpc_out=paths=source_relative:. ec
 ## 文档
 
 - [`docs/protocol.md`](docs/protocol.md)：线协议规范（subject、帧格式、握手、流控、生命周期、失败模型、限制）。
+- [`docs/deployment.md`](docs/deployment.md)：部署指南（同集群与私有云/混合云拓扑、leaf node、readiness 与摘流、NATS ACL、账号/租户隔离、TLS/认证、限额、故障处理）。
+- [`docs/benchmarks.md`](docs/benchmarks.md)：drpc-nats 与 loopback TCP 对照基准的方法、实测参考与 caveat。
 - [`docs/decisions.md`](docs/decisions.md)：架构决策记录（ADR-001 起，只追加）。
 - [`docs/dev-environment.md`](docs/dev-environment.md)：本地工具链、提交前门禁、基准基线与常见坑。
 - [`CHANGELOG.md`](CHANGELOG.md)：变更记录。

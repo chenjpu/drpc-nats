@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 开发中（未发布），ADR-001 ~ ADR-015 |
+| 状态 | 开发中（未发布），ADR-001 ~ ADR-016 |
 | 格式 | 每条记录：状态、背景、决策、后果、已否决的备选 |
-| 相关文档 | [protocol.md](protocol.md)、[dev-environment.md](dev-environment.md)、[README](../README.md) |
+| 相关文档 | [protocol.md](protocol.md)、[deployment.md](deployment.md)、[benchmarks.md](benchmarks.md)、[dev-environment.md](dev-environment.md)、[README](../README.md) |
 
 编号规则：`ADR-0NN`；只追加不修改。推翻旧决策时新增一条，并在旧条目注明 `Superseded by ADR-0NN`。
 
@@ -408,3 +408,41 @@
 - 保留 open 订阅并在 `onOpen` 中一律回 `REFUSE`：queue group 会把 `OPEN` 投给该成员后拒绝，既抢走同组健康实例的流量，又让客户端收到失败而不是被路由到其他实例。
 - 只给具体类型加方法但保持 `Listen` 返回 `net.Listener`：调用方必须依赖匿名接口断言，API 不可发现。
 - 新增独立的 drain 超时、拒绝码或协议字段：摘流不改变线协议，`REFUSE busy` 已有语义足够；等待已有会话结束属于调用方（如 `Close` 或进程退出）的编排决策。
+
+---
+
+## ADR-016 以 TCP 对照基准、部署指南与 leaf node/ACL 测试验证部署形态
+
+**状态**：采纳。
+
+**背景**：P1 之后，库本身已具备传输、流控、生命周期与优雅摘流，但部署形态还没有可照做的指南，也没有测试为部署假设背书。具体有三个缺口：
+
+- 性能：只有 `drpc-nats` 的绝对数字，无法区分 drpc 自身开销与 NATS 字节管道引入的开销；把 NATS 的额外成本误当成库的整体性能，或反过来在调优分片/窗口时只看单一数字，都缺少对照基线。
+- 文档：私有云/混合云不出站的接法（出站 NATS 连接与 leaf node）、readiness 与 `StopAccepting`/`ResumeAccepting` 的编排、NATS subject ACL 最小权限表、账号/租户前缀隔离、TLS/认证与限额，散落在 ADR 与协议文档中，没有一份面向部署者的入口。
+- 验证：leaf node 拓扑能否承载会话（含双向大载荷、drpc 端到端与摘流/恢复）、最小权限表是否真的足够且越权会被拒绝、权限配置错误如何暴露，都需要可执行测试，否则 subject 布局或 nats.go 行为变化时文档会悄悄失真。
+
+**决策**：
+
+- 新增 `bench_tcp_test.go`：提供 `BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`，与 `bench_test.go` 的三个 NATS 基准一一对应；使用 loopback TCP、复用 `benchServeDRPC`，连接与 goroutine 在基准结束时干净关闭。TCP 基准只作参考，不纳入 `TestBenchmarkBudgets` 分配预算。
+- 新增 `docs/benchmarks.md`：记录六个基准的对应关系与运行命令、linux/amd64 实测参考表（含日期、环境与选项）、如何解读（一元 RPC、PingPong、Stream、分配来源）以及 caveat（进程内 NATS、loopback、无 TLS、平均值非尾延迟、非容量承诺）。数字来自真实运行，随负载波动，只作数量级对照。
+- 新增 `docs/deployment.md`：覆盖角色与前置条件、同集群基线与私有云/混合云的两种接法（方案 A 出站 NATS 连接、方案 B 私有云内 leaf node，含 hub/leaf 配置骨架与安全边界）、readiness + 摘流编排顺序与应用内示例、NATS subject 最小权限表及权限错误暴露方式、账号与租户 prefix 隔离、TLS/认证、限额与容量、可观测性与故障处理、部署层面非目标。文档不含凭据、真实地址或开发环境地址；示例域名使用文档保留域。
+- 新增 `leaf_test.go`：在进程内启动 hub 与 leaf 两个 `nats-server`（hub 的 `LeafNode.Port=-1` 由系统分配随机端口后回写，leaf 以 `nats-leaf://` remote 主动连接，等待两端 `NumLeafNodes()>0`），验证跨 leaf 的 `Dial`/`Accept` 与超过一个窗口的双向 roundtrip（DATA 与 CREDIT 都跨越 leaf 链路）、经 leaf 的完整 drpc 一元 RPC，以及 leaf 上 `StopAccepting` 后 hub 侧 `Dial` 最终得到 `nats.ErrNoResponders`、已有会话不受影响、`ResumeAccepting` 后可重新建立会话。测试对兴趣传播的异步窗口使用最终一致重试，只对 `ErrNoResponders` 与握手超时重试。
+- 新增 `acl_test.go`：用 `server.Users` + `server.Permissions` 把部署文档的最小权限表写成测试。`TestACLMinimalPermissions` 验证 listener/client 仅持文档权限即可建立会话并完成触发双向 CREDIT 的大载荷往返；`TestACLEnforcesPermissions` 验证越权订阅（`PermissionErrOnSubscribe` 下 `NextMsg` 返回 `nats.ErrPermissionViolation`）与越权发布（经 `nats.ErrorHandler` 异步捕获）被拒；`TestACLMisconfiguredListenerReportsAsyncError` 固定“open 订阅被拒只经 NATS 异步错误通道上报、`Listen` 仍返回成功”的行为；`TestACLDeniedDialTimesOut` 与 `TestPrefixIsolationWithNATSPermissions` 验证无权限用户与跨租户前缀的 `Dial` 以握手超时失败并触发权限违规。测试凭据只是进程内测试服务器的占位值，不写入文档。
+- 在 `internal/natstest` 抽出 `RunServerOnly`，供需要自定义用户/权限的测试启动不带默认客户端的进程内 server；`RunServerWithOptions` 行为不变并复用它。
+- 追加本 ADR，`docs/decisions.md` 状态范围更新为 `ADR-001 ~ ADR-016`；同步更新 `README.md`、`docs/dev-environment.md`（基准说明、TCP 对照参考、过时的提交状态描述）与 `CHANGELOG.md`。
+
+**后果**：
+
+- 部署文档中的最小权限表与 leaf node 拓扑结论有测试背书；以后修改 subject 布局、队列订阅方式或权限需求，`acl_test.go` 与 `leaf_test.go` 会先失败，而不是等部署后才发现。
+- TCP 对照给出了 drpc 自身基线：loopback 条件下，一元 RPC 的 drpc-nats 相对 TCP 的增量主要来自 NATS 往返、消息对象与投递路径的分配（约 56 µs、约 37 次分配、约 3.2 KB/RPC）；PingPong 约 10 倍、Stream 约 1/5 吞吐的差异来自 NATS 分帧、路由拷贝与 credit 流控。调优分片/窗口/心跳后应同时重跑两组基准，避免把 drpc 成本误判为传输成本。
+- 基准与拓扑/ACL 测试都跑在进程内与 loopback 上，不能替代真实跨主机、TLS/mTLS、多跳 leaf 或生产负载下的容量验证；`docs/benchmarks.md` 与 `docs/deployment.md` 已明确写出这一边界，并要求部署前在目标拓扑复测。
+- leaf node 的订阅兴趣传播是异步的：leaf 上 `StopAccepting` 后，hub 侧 `Dial` 在传播窗口内仍可能被路由到正在摘流的 listener，得到 `REFUSE busy` 或握手超时；文档要求客户端把 `ErrRefused`（busy）、`nats.ErrNoResponders` 与握手超时视为可重试错误。
+- 权限违规主要通过异步错误通道暴露，`Listen` 与 `Dial` 的返回值可能只是成功或超时；部署指南据此要求两侧必须配置 `nats.ErrorHandler` 并监控权限违规。
+- 新增的 leaf/ACL 测试会多启动内嵌 NATS server 与若干连接，仍通过 `natstest` 纳入 `CheckClean`、`goleak` 与 `testgate` 资源门禁。
+
+**已否决**：
+
+- 把 TCP 基准也纳入 `TestBenchmarkBudgets`：TCP 数字受内核缓冲与调度影响，且测的是 drpc/内核行为，不适合作为本库的分配 ratchet；预算继续只锁 NATS 路径。
+- 只写部署文档、不为权限表与 leaf 拓扑加测试：无法自动发现文档漂移，尤其是 `QueueSubscribe` 权限失败只走异步通道、leaf 兴趣传播异步这类容易写错的行为。
+- 在默认测试里依赖外部 NATS 集群、真实证书或跨主机网络：破坏“测试只用进程内真实 nats-server、不依赖外部服务”的基线，也引入密钥管理负担；TLS/mTLS 与多主机验证留给部署前环境验证。
+- 新增独立的基准工具或外部依赖：`go test -bench` 与现有 `bench_test.go` 已足够，TCP 基准直接放在同包测试中复用 `benchServeDRPC` 与清理设施。

@@ -55,6 +55,27 @@ func RunServer(tb testing.TB) (*nats.Conn, *server.Server) {
 // the loopback defaults, so it may override them.
 func RunServerWithOptions(tb testing.TB, configure func(*server.Options)) (*nats.Conn, *server.Server) {
 	tb.Helper()
+	srv := RunServerOnly(tb, configure)
+
+	// The returned connection must not reconnect on its own: tests shut a
+	// server down in the middle of a test on purpose, and a connection that
+	// keeps retrying in the background for up to two minutes would buffer
+	// publishes instead of failing them. A test that needs reconnect semantics
+	// connects itself.
+	conn, err := nats.Connect(srv.ClientURL(), nats.NoReconnect())
+	if err != nil {
+		tb.Fatalf("natstest: connect: %v", err)
+	}
+	tb.Cleanup(conn.Close)
+	return conn, srv
+}
+
+// RunServerOnly starts a NATS server with the same loopback defaults as
+// RunServer but without opening the helper client connection. Tests whose
+// server requires credentials use it and connect with the credentials they
+// need.
+func RunServerOnly(tb testing.TB, configure func(*server.Options)) *server.Server {
+	tb.Helper()
 	opts := &server.Options{
 		Host:   "127.0.0.1",
 		Port:   -1, // let the OS pick a free port
@@ -88,18 +109,7 @@ func RunServerWithOptions(tb testing.TB, configure func(*server.Options)) (*nats
 		srv.WaitForShutdown()
 		untrack(srv)
 	})
-
-	// The returned connection must not reconnect on its own: tests shut a
-	// server down in the middle of a test on purpose, and a connection that
-	// keeps retrying in the background for up to two minutes would buffer
-	// publishes instead of failing them. A test that needs reconnect semantics
-	// connects itself.
-	conn, err := nats.Connect(srv.ClientURL(), nats.NoReconnect())
-	if err != nil {
-		tb.Fatalf("natstest: connect: %v", err)
-	}
-	tb.Cleanup(conn.Close)
-	return conn, srv
+	return srv
 }
 
 // startupLogLines bounds how many server log lines captureLogger keeps.

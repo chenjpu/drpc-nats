@@ -90,7 +90,7 @@ go test -run '^$' -bench . -benchtime 1s -benchmem .
 go test -run '^TestBenchmarkBudgets$' -count=1 -v .
 ```
 
-- 三个基准：`BenchmarkPingPong`（默认选项 8 字节往返）、`BenchmarkStream`（8 MiB 单向流，默认 chunk/window）、`BenchmarkDRPCUnary`（完整 drpc 一元 RPC，64 字节负载，经进程内 NATS）。
+- 六个基准：NATS 路径的 `BenchmarkPingPong`（默认选项 8 字节往返）、`BenchmarkStream`（8 MiB 单向流，默认 chunk/window）、`BenchmarkDRPCUnary`（完整 drpc 一元 RPC，64 字节负载，经进程内 NATS）；以及一一对应的 loopback TCP 对照 `BenchmarkTCPPingPong`、`BenchmarkTCPStream`、`BenchmarkTCPDRPCUnary`。方法、实测数字与 caveat 见 [benchmarks.md](benchmarks.md)。
 - `TestBenchmarkBudgets` 在非 `-race` 且 `linux/amd64` 时断言 `allocs/op` 与 `B/op` 上限，并打印 `ns/op`；其他平台跳过。**时间只记录不设闸**：共享 runner 的 `ns/op` 波动太大，而分配次数跨机器确定。CI 在 `-race` 全套之前先跑一次预算测试。
 - 当前预算（`bench_budget_test.go`，linux/amd64）：
 
@@ -100,7 +100,7 @@ go test -run '^TestBenchmarkBudgets$' -count=1 -v .
 | `BenchmarkStream` | 2600 | 28 MiB | 2389 / 约 26.5 MB |
 | `BenchmarkDRPCUnary` | 50 | 5500 | 47 / 约 5.1 KB |
 
-- 本机 Windows（i7-13700F，go1.27.5）实测参考，不参与断言：`BenchmarkPingPong` 约 24 allocs/op、1844 B/op、65 µs/op；`BenchmarkStream` 约 3725 allocs/op、22.3 MB/op、778 MB/s；`BenchmarkDRPCUnary` 约 49 allocs/op、5318 B/op、161 µs/op。
+- 本机 Windows（i7-13700F，go1.27.5）实测参考，不参与断言：`BenchmarkPingPong` 约 24 allocs/op、1844 B/op、65 µs/op；`BenchmarkStream` 约 3725 allocs/op、22.3 MB/op、778 MB/s；`BenchmarkDRPCUnary` 约 49 allocs/op、5318 B/op、161 µs/op。TCP 对照同机单次运行约：`BenchmarkTCPPingPong` 13 µs、`BenchmarkTCPStream` 3.1 GB/s、`BenchmarkTCPDRPCUnary` 87 µs / 10 allocs / 1902 B。单次运行的时间受机器负载影响较大（Windows 上 `BenchmarkPingPong` 曾在 65–120 µs 间波动），只作数量级参考；分配计数更稳定。
 - 预算是有意留出余量的 ratchet：只有当热点路径多出一次分配或明显增长时才会失败。优化后应下调预算记录值，而不是只让它更松。
 
 ## 4. 重新生成测试桩
@@ -119,12 +119,12 @@ protoc --go_out=paths=source_relative:. --go-drpc_out=paths=source_relative:. ec
 - **CRLF**：仓库在 Windows 上 `core.autocrlf=true`，`gofmt -l` 与 diff 偶尔会受行尾影响；提交前以 `gofmt -l .` 无输出为准。
 - **PowerShell 控制台编码**：默认代码页下控制台可能把中文显示成乱码；读写中文文档统一用 UTF-8 的编辑工具，不要依赖控制台回显判断文件内容。
 - **WSL 的 localhost 警告**：启动 `wsl` 时若打印 localhost 代理相关提示，不影响命令结果；不要把 `wsl bash -lc` 用于构建（PATH 污染）。
-- **测试用 NATS 服务器**：所有测试使用随机 loopback 端口的内嵌服务器，不连接外部 NATS，也不读取 `NATS_URL` 之类的环境变量。
+- **测试用 NATS 服务器**：所有测试使用随机 loopback 端口的内嵌服务器，不连接外部 NATS，也不读取 `NATS_URL` 之类的环境变量。leaf node 与 ACL 测试同样在进程内启动 `nats-server`（`leaf_test.go`、`acl_test.go`），不依赖外部证书或服务；TLS/mTLS 与真实跨主机链路不在默认测试覆盖范围内。
 - **`go test` 全绿但进程退出码非 0**：先看 `TestMain` 输出（`goleak`/NATS 清理/资源门禁），而不是只看 `ok` 行。
 - **`go.sum`/`go.mod`**：依赖由 `go mod tidy` 维护；升级 `nats.go`/`nats-server` 后需重跑 386 vet、`-race` 与基准预算，并在 `docs/decisions.md` 追加 ADR（若触及版本策略或协议）。
 
 ## 6. 提交规范
 
-- 提交前用 `git status`、`git diff --cached --stat` 确认文件清单；本仓库目前尚未提交任何内容，首次提交前建议按功能分块检查（库、测试、文档/CI 可分开审阅）。
+- 提交前用 `git status`、`git diff --cached --stat` 确认文件清单；仓库按功能分块提交（传输、摘流、基准与部署文档等），保持每个提交可独立审阅。
 - 提交信息使用祈使句；发布与打 tag 另行确认，不在本地门禁中自动执行。
 - 不要把凭据、个人 NATS 地址或 `.env` 写进仓库与文档。

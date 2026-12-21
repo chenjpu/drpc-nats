@@ -85,6 +85,12 @@ func (e *env) dial(nc *nats.Conn, service string, opts ...drpcnats.Option) (net.
 // accept waits for a session from lis, failing the test on timeout.
 func (e *env) accept(lis net.Listener) net.Conn {
 	e.t.Helper()
+	return acceptTracked(e.t, lis)
+}
+
+// acceptTracked waits for a session from lis and closes it at test cleanup.
+func acceptTracked(t *testing.T, lis net.Listener) net.Conn {
+	t.Helper()
 	type result struct {
 		conn net.Conn
 		err  error
@@ -97,12 +103,12 @@ func (e *env) accept(lis net.Listener) net.Conn {
 	select {
 	case res := <-ch:
 		if res.err != nil {
-			e.t.Fatalf("Accept: %v", res.err)
+			t.Fatalf("Accept: %v", res.err)
 		}
-		e.t.Cleanup(func() { _ = res.conn.Close() })
+		t.Cleanup(func() { _ = res.conn.Close() })
 		return res.conn
 	case <-time.After(testTimeout):
-		e.t.Fatal("Accept timed out")
+		t.Fatal("Accept timed out")
 		return nil
 	}
 }
